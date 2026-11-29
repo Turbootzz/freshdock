@@ -1862,7 +1862,8 @@ impl<R: CommandRunner> DockerOps for Nerdctl<R> {
         // evidence: the tag named the same image before and after the
         // create, and the new container's filesystem sits on that image.
         // The one case this can't catch: the tag moved away and back during
-        // the create, to an image with the same layers.
+        // the create, to an image with the same layers (or to any image when
+        // no snapshot is recorded to check).
         let from_tag = image == spec.image_ref && !image.contains('@');
         let before = match from_tag {
             true => self.try_identify(image).await,

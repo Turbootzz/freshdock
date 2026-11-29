@@ -287,8 +287,9 @@ logs both.
   above. A container freshdock itself creates from its tag is noted at once, when
   the tag names the same image before and after the create and the new
   container's filesystem sits on it, so this doesn't apply to it. (Only a tag
-  moved away and back by something else during that one create, to an image
-  with the same layers, could make that note wrong.)
+  moved away and back by something else during that one create could make that
+  note wrong: to an image with the same layers, or to any image when containerd
+  records no snapshot for the new container, so its filesystem can't be checked.)
 
   `freshdock check` reads the same notes, and tells a container it has no note
   for from its filesystem in the same way, so it reports each container by the
