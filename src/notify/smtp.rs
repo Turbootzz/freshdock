@@ -9,7 +9,11 @@
 //! CI has no way to reach, so `starttls` / `implicit` remain covered by the
 //! manual test in `docs/manual-tests/smtp.md`.
 
-use lettre::message::Mailbox;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lettre::message::{Mailbox, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use tracing::warn;
@@ -64,8 +68,24 @@ fn build_message(
         builder = builder.to(addr.clone());
     }
     builder
-        .body(msg.body.clone())
+        .message_id(Some(message_id(from)))
+        .singlepart(SinglePart::plain(msg.body.clone()))
         .map_err(|e| NotifyError::Smtp(e.to_string()))
+}
+
+/// A unique Message-ID on the sender's domain (lettre would use `localhost`).
+fn message_id(from: &Mailbox) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(nanos);
+    format!(
+        "<{nanos:x}.{:016x}@{}>",
+        hasher.finish(),
+        from.email.domain()
+    )
 }
 
 impl SmtpNotifier {
@@ -175,6 +195,32 @@ mod tests {
         assert!(raw.contains("To: admin@example.com"));
         assert!(raw.contains(&format!("Subject: {}", msg.title)));
         assert!(raw.contains("passed its health check"));
+    }
+
+    /// Issue #111: without these headers some providers (Proton Mail) silently drop the mail.
+    #[test]
+    fn build_message_is_well_formed_mime_with_a_message_id_on_the_sender_domain() {
+        let from: Mailbox = "freshdock@example.com".parse().unwrap();
+        let to: Vec<Mailbox> = vec!["admin@example.com".parse().unwrap()];
+        let raw =
+            String::from_utf8(build_message(&from, &to, &rendered()).unwrap().formatted()).unwrap();
+        assert!(raw.contains("MIME-Version: 1.0\r\n"), "{raw}");
+        assert!(
+            raw.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+            "{raw}"
+        );
+        let id = raw
+            .lines()
+            .find_map(|l| l.strip_prefix("Message-ID: "))
+            .expect("a Message-ID header");
+        assert!(id.starts_with('<') && id.ends_with("@example.com>"), "{id}");
+    }
+
+    /// Two messages never share a Message-ID.
+    #[test]
+    fn message_ids_are_unique() {
+        let from: Mailbox = "freshdock@example.com".parse().unwrap();
+        assert_ne!(message_id(&from), message_id(&from));
     }
 
     #[test]

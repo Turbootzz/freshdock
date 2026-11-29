@@ -37,7 +37,11 @@ skip-tree = []
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is unmaintained, no known vulnerability. Moving the cron
+    # calendar code to jiff is its own change.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only, replacement tracked separately" },
+]
 
 [sources]
 unknown-registry = "deny"

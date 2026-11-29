@@ -48,7 +48,16 @@ pub struct Policy {
     pub hooks: LifecycleHooks,
     /// Enablement came from `watch_all`, not from any label (issue #79).
     pub auto_enabled: bool,
+    /// Stale-image threshold in days (issue #112); `None` is off.
+    pub stale_days: Option<u32>,
+    /// A `freshdock.stale-days` value that did not parse; the check is then off.
+    pub invalid_stale_days: Option<String>,
+    /// `freshdock.notify=false` was set explicitly; an absent label is not an opt-out.
+    pub notify_opted_out: bool,
 }
+
+/// The per-container stale threshold label (issue #112).
+pub const STALE_DAYS_LABEL: &str = "freshdock.stale-days";
 
 /// A single lifecycle hook: a command exec'd inside the container via
 /// `sh -c`, bounded by a timeout.
@@ -99,6 +108,10 @@ pub struct PolicyDefaults {
     /// Treat a container with no enable label as enabled (issue #79). The
     /// explicit opt-outs still apply.
     pub watch_all: bool,
+    /// Default for `freshdock.notify` on an enabled container (issue #110).
+    pub notify_all: bool,
+    /// Default for `freshdock.stale-days`.
+    pub stale_days: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,6 +153,9 @@ pub fn parse_policy(
             cleanup: false,
             hooks: LifecycleHooks::default(),
             auto_enabled: false,
+            stale_days: None,
+            invalid_stale_days: None,
+            notify_opted_out: false,
         });
     }
 
@@ -156,9 +172,10 @@ pub fn parse_policy(
     };
 
     let notify = match labels.get("freshdock.notify") {
-        None => false,
+        None => defaults.notify_all,
         Some(v) => parse_bool("freshdock.notify", v)?,
     };
+    let notify_opted_out = labels.contains_key("freshdock.notify") && !notify;
 
     let schedule = labels.get("freshdock.schedule").cloned();
 
@@ -184,6 +201,15 @@ pub fn parse_policy(
         )?,
     };
 
+    // Alert-only, so a typo turns the check off rather than failing the policy.
+    let (stale_days, invalid_stale_days) = match labels.get(STALE_DAYS_LABEL) {
+        None => (defaults.stale_days, None),
+        Some(v) => match v.trim().parse::<u32>() {
+            Ok(days) => (Some(days).filter(|d| *d > 0), None),
+            Err(_) => (None, Some(v.clone())),
+        },
+    };
+
     Ok(Policy {
         enabled,
         mode,
@@ -192,6 +218,9 @@ pub fn parse_policy(
         cleanup,
         hooks,
         auto_enabled,
+        stale_days,
+        invalid_stale_days,
+        notify_opted_out,
     })
 }
 
@@ -255,6 +284,11 @@ pub fn explicitly_opts_out(labels: &HashMap<String, String>) -> bool {
     value("freshdock.enable") == "false"
         || value(WT_ENABLE) == "false"
         || value("freshdock.mode") == "off"
+}
+
+/// Any pre-update hook label, enabled or not; Portainer mode treats one as a veto.
+pub fn has_pre_update_hook(labels: &HashMap<String, String>) -> bool {
+    labels.contains_key("freshdock.lifecycle.pre-update") || labels.contains_key(WT_PRE_UPDATE)
 }
 
 /// Notes about `com.centurylinklabs.watchtower.*` labels freshdock ignores
@@ -1075,6 +1109,125 @@ mod tests {
         assert!(!p.auto_enabled);
     }
 
+    // --- stale image threshold (issue #112) ---
+
+    /// Defaults with a fleet-wide stale threshold of `days`.
+    fn stale_fleet(days: u32) -> PolicyDefaults {
+        PolicyDefaults {
+            stale_days: Some(days),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_days_label_overrides_the_fleet_default() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", "30")]),
+            stale_fleet(60),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, Some(30));
+    }
+
+    #[test]
+    fn absent_stale_days_label_inherits_the_fleet_default() {
+        let p = parse_policy(&labels(&[("freshdock.enable", "true")]), stale_fleet(60)).unwrap();
+        assert_eq!(p.stale_days, Some(60));
+
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, None, "no fleet setting, no label: off");
+    }
+
+    #[test]
+    fn stale_days_zero_excludes_the_container() {
+        let p = parse_policy(
+            &labels(&[
+                ("freshdock.enable", "true"),
+                ("freshdock.stale-days", " 0 "),
+            ]),
+            stale_fleet(60),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, None);
+    }
+
+    #[test]
+    fn stale_days_label_enables_the_check_without_a_fleet_default() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", "90")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, Some(90));
+    }
+
+    #[test]
+    fn an_invalid_stale_days_turns_the_check_off_without_failing_the_policy() {
+        for bad in ["banana", "-1", "1.5"] {
+            let p = parse_policy(
+                &labels(&[
+                    ("freshdock.enable", "true"),
+                    ("freshdock.mode", "live"),
+                    ("freshdock.stale-days", bad),
+                ]),
+                stale_fleet(60),
+            )
+            .unwrap_or_else(|e| panic!("{bad}: an alert-only typo must not fail the policy: {e}"));
+            assert!(p.enabled, "{bad}");
+            assert_eq!(p.mode, Mode::Live, "{bad}: updates are unaffected");
+            assert_eq!(p.stale_days, None, "{bad}: no fallback to the fleet value");
+            assert_eq!(p.invalid_stale_days.as_deref(), Some(bad));
+        }
+    }
+
+    #[test]
+    fn a_valid_stale_days_records_no_invalid_value() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", "30")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(p.invalid_stale_days, None);
+    }
+
+    #[test]
+    fn only_an_explicit_notify_false_is_an_opt_out() {
+        for (pairs, opted_out) in [
+            (&[("freshdock.enable", "true")][..], false),
+            (
+                &[("freshdock.enable", "true"), ("freshdock.notify", "true")][..],
+                false,
+            ),
+            (
+                &[
+                    ("freshdock.enable", "true"),
+                    ("freshdock.notify", " FALSE "),
+                ][..],
+                true,
+            ),
+        ] {
+            let p = parse_policy(&labels(pairs), PolicyDefaults::default()).unwrap();
+            assert_eq!(p.notify_opted_out, opted_out, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_container_has_no_stale_threshold() {
+        let p = parse_policy(
+            &labels(&[
+                ("freshdock.enable", "false"),
+                ("freshdock.stale-days", "30"),
+            ]),
+            stale_fleet(60),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, None);
+    }
+
     #[test]
     fn schedule_is_captured_as_string() {
         let p = parse_policy(
@@ -1087,5 +1240,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.schedule.as_deref(), Some("0 4 * * *"));
+    }
+
+    // --- notify_all fleet-wide default (issue #110) ---
+
+    /// Defaults with `notify_all` switched on.
+    fn notify_all() -> PolicyDefaults {
+        PolicyDefaults {
+            notify_all: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn notify_all_defaults_an_enabled_container_to_notify() {
+        let p = parse_policy(&labels(&[("freshdock.enable", "true")]), notify_all()).unwrap();
+        assert!(p.enabled);
+        assert!(p.notify);
+    }
+
+    #[test]
+    fn notify_false_label_opts_out_under_notify_all() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.notify", "false")]),
+            notify_all(),
+        )
+        .unwrap();
+        assert!(!p.notify);
+    }
+
+    #[test]
+    fn notify_true_label_still_works_without_notify_all() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.notify", "true")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert!(p.notify);
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert!(!p.notify, "no label and no notify_all stays silent");
+    }
+
+    #[test]
+    fn notify_all_never_enables_or_notifies_a_disabled_container() {
+        for pairs in [&[][..], &[("freshdock.enable", "false")][..]] {
+            let p = parse_policy(&labels(pairs), notify_all()).unwrap();
+            assert!(!p.enabled, "{pairs:?}");
+            assert!(!p.notify, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn notify_all_with_watch_all_covers_unlabelled_containers() {
+        let p = parse_policy(
+            &labels(&[]),
+            PolicyDefaults {
+                watch_all: true,
+                notify_all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(p.enabled);
+        assert!(p.auto_enabled);
+        assert!(p.notify);
+    }
+
+    #[test]
+    fn notify_all_applies_to_a_watchtower_enabled_container() {
+        let p = parse_policy(
+            &labels(&[("com.centurylinklabs.watchtower.enable", "true")]),
+            notify_all(),
+        )
+        .unwrap();
+        assert!(p.enabled);
+        assert!(p.notify);
+    }
+
+    #[test]
+    fn invalid_notify_label_still_errors_under_notify_all() {
+        let err = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.notify", "sure")]),
+            notify_all(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LabelError::InvalidBool { ref key, .. } if key == "freshdock.notify")
+        );
     }
 }

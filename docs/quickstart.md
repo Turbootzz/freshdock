@@ -63,6 +63,8 @@ Switch a container to an updating mode and give the daemon a writable socket:
       - "freshdock.notify=true"    # if you've configured a notifier
 ```
 
+`FRESHDOCK_NOTIFY_ALL=true` makes every enabled container notify without the label.
+
 Updates are [health-gated with automatic rollback](health-and-rollback.md): a broken new
 image is reverted, not left running.
 
@@ -70,7 +72,7 @@ image is reverted, not left running.
 
 - [Configuration reference](configuration.md): every label, setting, and env var.
 - [Scheduling](scheduling.md): modes and cron syntax.
-- [Notifications](notifications.md): webhook, Discord, Telegram, SMTP.
+- [Notifications](notifications.md): webhook, Discord, Telegram, SMTP, Gotify, Slack.
 - [Registry authentication](registry-auth.md): private images.
 - [Deployment](deployment.md): systemd, socket permissions, compatibility.
 - [Troubleshooting](troubleshooting.md): start here when something misbehaves.

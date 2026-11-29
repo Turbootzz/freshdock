@@ -1,16 +1,18 @@
 //! Notifications (Phase 6, PLAN §5.4).
 //!
-//! One [`Notifier`] trait, four backends (webhook / Discord / Telegram / SMTP),
-//! and a [`Dispatcher`] that renders each lifecycle event **once** and fans it
-//! out to every target subscribed to that event's [`Trigger`]. A send failure
-//! is logged and swallowed — notifications must never abort an update (the
+//! One [`Notifier`] trait, six backends (webhook / Discord / Telegram / SMTP /
+//! Gotify / Slack), and a [`Dispatcher`] that renders each lifecycle event
+//! **once** and fans it out to every target subscribed to that event's
+//! [`Trigger`]. A send failure is logged and swallowed — notifications must never abort an update (the
 //! scheduler's "a tick never propagates an error" contract).
 //!
 //! Wording lives in exactly one place ([`NotifyEvent::render`]); each backend
-//! only adapts the [`RenderedMessage`] to its wire format, so the three HTTP
+//! only adapts the [`RenderedMessage`] to its wire format, so the HTTP
 //! payloads and the email body can never drift apart (DRY).
 
 pub mod discord;
+pub mod gotify;
+pub mod slack;
 pub mod smtp;
 pub mod telegram;
 pub mod webhook;
@@ -21,10 +23,14 @@ use std::sync::Arc;
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
-use crate::config::{NotificationConfig, NotificationTarget, SmtpTls, resolve_smtp_tls};
+use crate::config::{
+    NotificationConfig, NotificationTarget, SmtpTls, resolve_smtp_tls, slack_webhook_url,
+};
 use crate::format::short_digest;
 use crate::rollback::RollbackReason;
 use discord::DiscordNotifier;
+use gotify::GotifyNotifier;
+use slack::SlackNotifier;
 use smtp::{SmtpNotifier, SmtpParams};
 use telegram::TelegramNotifier;
 use webhook::WebhookNotifier;
@@ -39,6 +45,8 @@ pub enum Trigger {
     Succeeded,
     /// A recreate failed its health gate and was rolled back.
     Failed,
+    /// A running image is older than its stale threshold (issue #112).
+    Stale,
 }
 
 impl Trigger {
@@ -48,6 +56,7 @@ impl Trigger {
             Trigger::Available => "available",
             Trigger::Succeeded => "succeeded",
             Trigger::Failed => "failed",
+            Trigger::Stale => "stale",
         }
     }
 
@@ -58,16 +67,34 @@ impl Trigger {
             "available" => Ok(Trigger::Available),
             "succeeded" => Ok(Trigger::Succeeded),
             "failed" => Ok(Trigger::Failed),
+            "stale" => Ok(Trigger::Stale),
             other => Err(other.to_string()),
         }
     }
 
     /// Every trigger — the default subscription when a target omits `triggers`.
     pub fn all() -> HashSet<Trigger> {
-        [Trigger::Available, Trigger::Succeeded, Trigger::Failed]
-            .into_iter()
-            .collect()
+        [
+            Trigger::Available,
+            Trigger::Succeeded,
+            Trigger::Failed,
+            Trigger::Stale,
+        ]
+        .into_iter()
+        .collect()
     }
+}
+
+/// One container in a stale-image digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleImage {
+    pub container: String,
+    /// The reference the container runs, for display.
+    pub image: String,
+    /// The image's build date (UTC).
+    pub built: chrono::NaiveDate,
+    pub age_days: i64,
+    pub threshold_days: u32,
 }
 
 /// A notifiable lifecycle event with everything needed to render every backend.
@@ -103,26 +130,52 @@ pub enum NotifyEvent {
         /// Containers it had planned to update and did not complete.
         remaining: Vec<String>,
     },
+    /// Running images past their stale threshold, one digest per sweep.
+    StaleImages { images: Vec<StaleImage> },
+    /// Portainer mode found an update but fired no webhook (issue #114).
+    RedeploySkipped {
+        container: String,
+        image: String,
+        latest_digest: String,
+        reason: String,
+    },
+    /// Portainer mode fired a webhook and the update did not land healthy.
+    RedeployFailed {
+        container: String,
+        image: String,
+        reason: String,
+    },
 }
 
 impl NotifyEvent {
     pub fn trigger(&self) -> Trigger {
         match self {
-            NotifyEvent::UpdateAvailable { .. } => Trigger::Available,
-            NotifyEvent::UpdateSucceeded { .. } => Trigger::Succeeded,
-            NotifyEvent::UpdateFailed { .. } | NotifyEvent::RolloutAborted { .. } => {
-                Trigger::Failed
+            NotifyEvent::UpdateAvailable { .. } | NotifyEvent::RedeploySkipped { .. } => {
+                Trigger::Available
             }
+            NotifyEvent::UpdateSucceeded { .. } => Trigger::Succeeded,
+            NotifyEvent::UpdateFailed { .. }
+            | NotifyEvent::RolloutAborted { .. }
+            | NotifyEvent::RedeployFailed { .. } => Trigger::Failed,
+            NotifyEvent::StaleImages { .. } => Trigger::Stale,
         }
     }
 
-    /// The subject of the event; for a rollout that is the project name.
-    pub fn container(&self) -> &str {
+    /// The subject of the event: the project for a rollout, a comma list of
+    /// container names for a stale digest.
+    pub fn container(&self) -> String {
         match self {
             NotifyEvent::UpdateAvailable { container, .. }
             | NotifyEvent::UpdateSucceeded { container, .. }
-            | NotifyEvent::UpdateFailed { container, .. } => container,
-            NotifyEvent::RolloutAborted { project, .. } => project,
+            | NotifyEvent::UpdateFailed { container, .. }
+            | NotifyEvent::RedeploySkipped { container, .. }
+            | NotifyEvent::RedeployFailed { container, .. } => container.clone(),
+            NotifyEvent::RolloutAborted { project, .. } => project.clone(),
+            NotifyEvent::StaleImages { images } => images
+                .iter()
+                .map(|i| i.container.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
         }
     }
 
@@ -183,14 +236,106 @@ impl NotifyEvent {
                     name_list(remaining)
                 ),
             ),
+            NotifyEvent::StaleImages { images } => stale_text(images),
+            NotifyEvent::RedeploySkipped {
+                container,
+                image,
+                latest_digest,
+                reason,
+            } => (
+                format!("Update not applied: {container}"),
+                format!(
+                    "A newer image is available for {image} ({}). Not applied: {reason}.",
+                    short_digest(latest_digest)
+                ),
+            ),
+            NotifyEvent::RedeployFailed {
+                container,
+                image,
+                reason,
+            } => (
+                format!("Update failed: {container}"),
+                format!(
+                    "Portainer was asked to redeploy {container} for {image}, but {reason}. \
+                     freshdock has read-only Docker access in Portainer mode and did not roll back."
+                ),
+            ),
         };
         RenderedMessage {
             title,
             body,
             trigger: self.trigger(),
-            container: self.container().to_string(),
+            container: self.container(),
         }
     }
+}
+
+/// Most containers one stale digest lists by name.
+const STALE_LINES_MAX: usize = 20;
+
+/// Byte budget for those lines: Discord and Telegram reject a message over 4096 chars.
+const STALE_LINES_BUDGET: usize = 3500;
+
+/// `1 day` or `N days`.
+fn days(n: i64) -> String {
+    if n == 1 {
+        "1 day".to_owned()
+    } else {
+        format!("{n} days")
+    }
+}
+
+/// Longest container name put in a stale title; Discord caps embed titles at 256.
+const STALE_TITLE_NAME_MAX: usize = 200;
+
+/// The container name as shown in a stale title, shortened when it would overflow.
+fn title_name(name: &str) -> String {
+    if name.chars().count() <= STALE_TITLE_NAME_MAX {
+        return name.to_owned();
+    }
+    let short: String = name.chars().take(STALE_TITLE_NAME_MAX).collect();
+    format!("{short}...")
+}
+
+/// Title and body for a stale-image digest.
+fn stale_text(images: &[StaleImage]) -> (String, String) {
+    let (title, lead, tail) = match images {
+        [one] => (
+            format!("Stale image: {}", title_name(&one.container)),
+            "This running container uses an image older than its threshold:",
+            "Update or replace it, or set freshdock.stale-days=0 on the container to stop these reminders.",
+        ),
+        _ => (
+            format!("Stale images: {} containers", images.len()),
+            "These running containers use an image older than their threshold:",
+            "Update or replace them, or set freshdock.stale-days=0 on a container to stop these reminders.",
+        ),
+    };
+    let mut lines = String::new();
+    let mut listed = 0;
+    for i in images.iter().take(STALE_LINES_MAX) {
+        let line = format!(
+            "\n- {}: {}, built {} ({} ago, threshold {})",
+            i.container,
+            i.image,
+            i.built,
+            days(i.age_days),
+            i.threshold_days
+        );
+        if lines.len() + line.len() > STALE_LINES_BUDGET {
+            break;
+        }
+        lines.push_str(&line);
+        listed += 1;
+    }
+    let mut body = lead.to_owned();
+    body.push_str(&lines);
+    if listed < images.len() {
+        body.push_str(&format!("\n- and {} more", images.len() - listed));
+    }
+    body.push('\n');
+    body.push_str(tail);
+    (title, body)
 }
 
 /// Render a container list for a message body, or `none` when it is empty.
@@ -203,8 +348,8 @@ fn name_list(names: &[String]) -> String {
 }
 
 /// Resolve a target's `triggers` config into a subscription set. Omitted
-/// (`None`) subscribes to all three; an unknown token fails with the target
-/// named so the operator can find it.
+/// (`None`) subscribes to every trigger; an unknown token fails with the
+/// target named so the operator can find it.
 fn parse_triggers(
     name: &str,
     triggers: Option<Vec<String>>,
@@ -217,7 +362,7 @@ fn parse_triggers(
                 Trigger::parse(t).map_err(|bad| NotifyError::Config {
                     name: name.to_string(),
                     reason: format!(
-                        "unknown trigger `{bad}` (expected available, succeeded, or failed)"
+                        "unknown trigger `{bad}` (expected available, succeeded, failed, or stale)"
                     ),
                 })
             })
@@ -282,15 +427,25 @@ fn build_target(
             bot_token,
             chat_id,
             triggers,
-        } => (
-            triggers,
-            Box::new(TelegramNotifier::new(
-                name,
-                bot_token,
-                chat_id,
-                http.clone(),
-            )),
-        ),
+        } => {
+            if bot_token.expose().is_empty() {
+                return Err(NotifyError::Config {
+                    name: name.to_string(),
+                    reason: "bot_token is empty (set it in the file or \
+                             FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN)"
+                        .to_string(),
+                });
+            }
+            (
+                triggers,
+                Box::new(TelegramNotifier::new(
+                    name,
+                    bot_token,
+                    chat_id,
+                    http.clone(),
+                )),
+            )
+        }
         NotificationTarget::Smtp {
             host,
             port,
@@ -315,6 +470,34 @@ fn build_target(
                     to,
                     tls,
                 })?),
+            )
+        }
+        NotificationTarget::Gotify {
+            url,
+            app_token,
+            priority,
+            triggers,
+        } => (
+            triggers,
+            Box::new(GotifyNotifier::new(
+                name,
+                url.expose(),
+                &app_token,
+                priority,
+            )?),
+        ),
+        NotificationTarget::Slack {
+            webhook_url,
+            triggers,
+        } => {
+            let webhook_url =
+                slack_webhook_url(webhook_url.expose()).map_err(|reason| NotifyError::Config {
+                    name: name.to_string(),
+                    reason,
+                })?;
+            (
+                triggers,
+                Box::new(SlackNotifier::new(name, webhook_url, http.clone())),
             )
         }
     };
@@ -353,22 +536,13 @@ pub enum NotifyError {
     Config { name: String, reason: String },
 }
 
-/// Shared POST-JSON path for the three HTTP backends (DRY). Strips the URL from
-/// any transport error via [`reqwest::Error::without_url`] so a webhook/Discord
+/// Shared send path for the HTTP backends (DRY). Strips the URL from any
+/// transport error via [`reqwest::Error::without_url`] so a webhook/Discord
 /// secret or a Telegram bot token embedded in the URL can never reach a log line
 /// (the [`crate::config::Secret`] invariant). A non-2xx becomes a typed
 /// [`NotifyError::Status`]; the dispatcher already logs which target failed.
-async fn post_json<B: Serialize + ?Sized>(
-    client: &reqwest::Client,
-    url: &str,
-    body: &B,
-) -> Result<(), NotifyError> {
-    let resp = client
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+async fn send_checked(req: reqwest::RequestBuilder) -> Result<(), NotifyError> {
+    let resp = req.send().await.map_err(reqwest::Error::without_url)?;
     let status = resp.status();
     if status.is_success() {
         Ok(())
@@ -377,14 +551,23 @@ async fn post_json<B: Serialize + ?Sized>(
     }
 }
 
+/// POST `body` as JSON to `url` through [`send_checked`].
+async fn post_json<B: Serialize + ?Sized>(
+    client: &reqwest::Client,
+    url: &str,
+    body: &B,
+) -> Result<(), NotifyError> {
+    send_checked(client.post(url).json(body)).await
+}
+
 /// One notification backend. `send` takes the already-rendered message so all
 /// wording stays centralized in [`NotifyEvent::render`].
 #[async_trait::async_trait]
 pub trait Notifier: Send + Sync {
     /// The target's config name (`[notifications.<name>]`), used only in logs.
     fn name(&self) -> &str;
-    /// The backend kind (`webhook`/`discord`/`telegram`/`smtp`) for the startup
-    /// summary. A `&'static str`, never a secret.
+    /// The backend kind (`webhook`/`discord`/`telegram`/`smtp`/`gotify`/`slack`)
+    /// for the startup summary. A `&'static str`, never a secret.
     fn kind(&self) -> &'static str;
     async fn send(&self, msg: &RenderedMessage) -> Result<(), NotifyError>;
 }
@@ -393,6 +576,15 @@ pub trait Notifier: Send + Sync {
 struct Target {
     triggers: HashSet<Trigger>,
     notifier: Box<dyn Notifier>,
+}
+
+/// What one [`Dispatcher::dispatch`] reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivery {
+    /// Targets subscribed to the event's trigger.
+    pub subscribed: usize,
+    /// Of those, the ones that accepted the message.
+    pub delivered: usize,
 }
 
 /// Holds every configured target. Cheap to clone (shared `Arc`) so it can be
@@ -479,26 +671,29 @@ impl Dispatcher {
     /// a successful send logs at INFO (`notification sent`), a failure at WARN,
     /// and an event that no target subscribed to logs at DEBUG — otherwise an
     /// operator can't tell "sent and the receiver dropped it" from "nothing was
-    /// subscribed to this trigger".
-    pub async fn dispatch(&self, event: &NotifyEvent) {
+    /// subscribed to this trigger". The returned [`Delivery`] may be ignored.
+    pub async fn dispatch(&self, event: &NotifyEvent) -> Delivery {
+        let mut delivery = Delivery::default();
         if self.targets.is_empty() {
-            return;
+            return delivery;
         }
         let trigger = event.trigger();
         let msg = event.render();
-        let mut delivered = 0usize;
         for target in self.targets.iter() {
             if !target.triggers.contains(&trigger) {
                 continue;
             }
-            delivered += 1;
+            delivery.subscribed += 1;
             match target.notifier.send(&msg).await {
-                Ok(()) => info!(
-                    target = %target.notifier.name(),
-                    trigger = %trigger.as_str(),
-                    container = %msg.container,
-                    "notification sent"
-                ),
+                Ok(()) => {
+                    delivery.delivered += 1;
+                    info!(
+                        target = %target.notifier.name(),
+                        trigger = %trigger.as_str(),
+                        container = %msg.container,
+                        "notification sent"
+                    )
+                }
                 Err(e) => warn!(
                     target = %target.notifier.name(),
                     error = %e,
@@ -506,13 +701,14 @@ impl Dispatcher {
                 ),
             }
         }
-        if delivered == 0 {
+        if delivery.subscribed == 0 {
             debug!(
                 trigger = %trigger.as_str(),
                 container = %msg.container,
                 "no notification target subscribes to this trigger"
             );
         }
+        delivery
     }
 }
 
@@ -614,7 +810,12 @@ mod tests {
 
     #[test]
     fn trigger_parse_roundtrips_and_rejects_junk() {
-        for t in [Trigger::Available, Trigger::Succeeded, Trigger::Failed] {
+        for t in [
+            Trigger::Available,
+            Trigger::Succeeded,
+            Trigger::Failed,
+            Trigger::Stale,
+        ] {
             assert_eq!(Trigger::parse(t.as_str()), Ok(t));
         }
         assert_eq!(Trigger::parse("  FAILED "), Ok(Trigger::Failed));
@@ -640,6 +841,38 @@ mod tests {
         assert!(f.title.contains("Update failed"));
         assert!(f.body.contains("health check timed out"));
         assert!(f.body.contains("web-old-1700000000"));
+    }
+
+    /// The two Portainer events map to available and failed, and never claim a rollback.
+    #[test]
+    fn portainer_events_render_with_their_trigger_and_wording() {
+        let skipped = NotifyEvent::RedeploySkipped {
+            container: "web".into(),
+            image: "nginx:latest".into(),
+            latest_digest: DIG.into(),
+            reason: "no Portainer container webhook is enabled for this container".into(),
+        };
+        assert_eq!(skipped.trigger(), Trigger::Available);
+        let r = skipped.render();
+        assert!(r.title.contains("Update not applied: web"), "{}", r.title);
+        assert!(
+            r.body
+                .contains("Not applied: no Portainer container webhook"),
+            "{}",
+            r.body
+        );
+        assert!(!r.body.contains(DIG));
+
+        let failed = NotifyEvent::RedeployFailed {
+            container: "web".into(),
+            image: "nginx:latest".into(),
+            reason: "the container was not replaced within the deploy timeout".into(),
+        };
+        assert_eq!(failed.trigger(), Trigger::Failed);
+        assert_eq!(failed.container(), "web");
+        let r = failed.render();
+        assert!(r.body.contains("did not roll back"), "{}", r.body);
+        assert!(!r.body.contains("rolled back to"), "{}", r.body);
     }
 
     #[test]
@@ -676,6 +909,165 @@ mod tests {
         }
         .render();
         assert!(r.body.contains("Updated before stopping: none"));
+    }
+
+    /// One stale image entry with fixed dates.
+    fn stale_image(container: &str, image: &str) -> StaleImage {
+        StaleImage {
+            container: container.into(),
+            image: image.into(),
+            built: chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            age_days: 273,
+            threshold_days: 60,
+        }
+    }
+
+    #[test]
+    fn a_single_stale_image_renders_with_its_name_in_the_title() {
+        let event = NotifyEvent::StaleImages {
+            images: vec![stale_image("web", "nginx:1.19")],
+        };
+        assert_eq!(event.trigger(), Trigger::Stale);
+        assert_eq!(event.container(), "web");
+
+        let r = event.render();
+        assert_eq!(r.title, "Stale image: web");
+        assert_eq!(r.container, "web");
+        assert!(
+            r.body
+                .contains("- web: nginx:1.19, built 2026-03-01 (273 days ago, threshold 60)"),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("freshdock.stale-days=0"), "{}", r.body);
+        assert!(r.body.is_ascii(), "{}", r.body);
+    }
+
+    #[test]
+    fn a_long_container_name_is_shortened_in_the_title_only() {
+        let name = "a".repeat(244);
+        let event = NotifyEvent::StaleImages {
+            images: vec![stale_image(&name, "nginx:1.19")],
+        };
+        let r = event.render();
+        assert!(r.title.chars().count() <= 256, "{}", r.title.len());
+        assert!(r.title.ends_with("..."), "{}", r.title);
+        assert!(r.body.contains(&name), "{}", r.body);
+    }
+
+    #[test]
+    fn several_stale_images_render_as_one_digest() {
+        let event = NotifyEvent::StaleImages {
+            images: vec![
+                stale_image("api", "app:2"),
+                stale_image("db", "postgres:13"),
+                stale_image("web", "nginx:1.19"),
+            ],
+        };
+        assert_eq!(event.container(), "api,db,web");
+
+        let r = event.render();
+        assert_eq!(r.title, "Stale images: 3 containers");
+        let lines: Vec<&str> = r.body.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(lines.len(), 3, "{}", r.body);
+        assert!(lines[0].starts_with("- api: app:2"), "{}", r.body);
+        assert!(lines[2].starts_with("- web: nginx:1.19"), "{}", r.body);
+    }
+
+    #[test]
+    fn a_one_day_old_image_reads_as_one_day() {
+        let image = StaleImage {
+            age_days: 1,
+            threshold_days: 1,
+            ..stale_image("web", "nginx:1.19")
+        };
+        let r = NotifyEvent::StaleImages {
+            images: vec![image],
+        }
+        .render();
+        assert!(r.body.contains("(1 day ago, threshold 1)"), "{}", r.body);
+    }
+
+    /// `n` stale images whose names and references are `width` characters long.
+    fn many_stale_images(n: usize, width: usize) -> Vec<StaleImage> {
+        (0..n)
+            .map(|i| {
+                let name = format!("{i:02}-{}", "c".repeat(width));
+                let image = format!("registry.example.com/{}:{i}", "i".repeat(width));
+                stale_image(&name, &image)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_large_stale_digest_fits_one_chat_message_and_counts_the_rest() {
+        // Short names hit the line cap; long ones hit the byte budget first.
+        for (width, capped_by_lines) in [(10, true), (120, false)] {
+            let r = NotifyEvent::StaleImages {
+                images: many_stale_images(60, width),
+            }
+            .render();
+            assert_eq!(r.title, "Stale images: 60 containers");
+            let telegram = format!("{}\n\n{}", r.title, r.body);
+            assert!(telegram.chars().count() < 4096, "width {width}");
+
+            let listed = r
+                .body
+                .lines()
+                .filter(|l| l.starts_with("- ") && !l.starts_with("- and "))
+                .count();
+            assert_eq!(listed == STALE_LINES_MAX, capped_by_lines, "width {width}");
+            assert!(
+                r.body.contains(&format!("\n- and {} more\n", 60 - listed)),
+                "width {width}: {}",
+                r.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_how_many_subscribed_targets_accepted() {
+        let (boom, _) = RecordingNotifier::failing("boom");
+        let (ok, _, _) = RecordingNotifier::new("ok");
+        let (other, _, other_calls) = RecordingNotifier::new("other");
+        let d = Dispatcher::from_targets(vec![
+            target(Trigger::all(), boom),
+            target(Trigger::all(), ok),
+            target([Trigger::Failed].into_iter().collect(), other),
+        ]);
+        assert_eq!(
+            d.dispatch(&succeeded()).await,
+            Delivery {
+                subscribed: 2,
+                delivered: 1
+            }
+        );
+        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            Dispatcher::noop().dispatch(&succeeded()).await,
+            Delivery::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_target_subscribed_to_stale_only_receives_stale() {
+        let (stale_only, seen, calls) = RecordingNotifier::new("audit");
+        let d = Dispatcher::from_targets(vec![target(
+            [Trigger::Stale].into_iter().collect(),
+            stale_only,
+        )]);
+
+        for event in [available(), succeeded(), failed()] {
+            d.dispatch(&event).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        d.dispatch(&NotifyEvent::StaleImages {
+            images: vec![stale_image("web", "nginx:1.19")],
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.lock().unwrap()[0].trigger, Trigger::Stale);
     }
 
     #[tokio::test]
@@ -736,8 +1128,21 @@ mod tests {
     }
 
     #[test]
-    fn omitted_triggers_subscribe_to_all_three() {
-        assert_eq!(parse_triggers("x", None).unwrap(), Trigger::all());
+    fn omitted_triggers_subscribe_to_all_four() {
+        let all = parse_triggers("x", None).unwrap();
+        assert_eq!(all, Trigger::all());
+        assert_eq!(all.len(), 4);
+        assert!(all.contains(&Trigger::Stale));
+    }
+
+    #[test]
+    fn an_unknown_trigger_names_all_four_choices() {
+        let err = parse_triggers("x", Some(vec!["stael".into()])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected available, succeeded, failed, or stale"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -942,6 +1347,22 @@ mod tests {
                 triggers: None,
             },
         );
+        targets.insert(
+            "push".to_string(),
+            NotificationTarget::Gotify {
+                url: Secret::new("https://proxyuser:PROXYSECRET@push.example.com"),
+                app_token: Secret::new("GOTIFYSECRET"),
+                priority: Some(8),
+                triggers: None,
+            },
+        );
+        targets.insert(
+            "team".to_string(),
+            NotificationTarget::Slack {
+                webhook_url: Secret::new("https://hooks.slack.com/services/T/B/SLACKSECRET"),
+                triggers: None,
+            },
+        );
         let d = Dispatcher::from_config(
             NotificationConfig { targets },
             crate::http::client().expect("http client"),
@@ -950,11 +1371,106 @@ mod tests {
         assert!(out.contains("notification targets configured"), "{out}");
         assert!(out.contains("ops(webhook)"), "{out}");
         assert!(out.contains("chat(discord)"), "{out}");
+        assert!(out.contains("push(gotify)"), "{out}");
+        assert!(out.contains("team(slack)"), "{out}");
         assert!(out.contains("succeeded"), "{out}");
-        assert!(
-            !out.contains("SECRETTOKEN"),
-            "the summary must never print a secret: {out}"
+        for secret in ["SECRETTOKEN", "PROXYSECRET", "GOTIFYSECRET", "SLACKSECRET"] {
+            assert!(
+                !out.contains(secret),
+                "the summary must never print a secret: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_target_skips_a_gotify_target_with_a_bad_base_url() {
+        use crate::config::Secret;
+        for url in ["ftp://push.example.com", "not a url"] {
+            let target = NotificationTarget::Gotify {
+                url: Secret::new(url),
+                app_token: Secret::new("t"),
+                priority: None,
+                triggers: None,
+            };
+            let built = build_target("push", target, &crate::http::client().expect("http client"));
+            match built {
+                Err(NotifyError::Config { name, .. }) => assert_eq!(name, "push"),
+                Err(e) => panic!("expected a config error for {url}, got {e}"),
+                Ok(_) => panic!("{url} must be rejected"),
+            }
+        }
+    }
+
+    /// Build `target` as `name` and return the config error it must produce.
+    fn build_config_error(name: &str, target: NotificationTarget) -> String {
+        match build_target(name, target, &crate::http::client().expect("http client")) {
+            Err(NotifyError::Config { name: got, reason }) => {
+                assert_eq!(got, name);
+                reason
+            }
+            Err(e) => panic!("expected a config error, got {e}"),
+            Ok(_) => panic!("the target must be rejected"),
+        }
+    }
+
+    #[test]
+    fn build_target_rejects_an_empty_telegram_bot_token() {
+        use crate::config::Secret;
+        let reason = build_config_error(
+            "tg",
+            NotificationTarget::Telegram {
+                bot_token: Secret::default(),
+                chat_id: "42".into(),
+                triggers: None,
+            },
         );
+        assert!(reason.contains("bot_token is empty"), "{reason}");
+    }
+
+    #[test]
+    fn build_target_resolves_a_slack_url_in_the_webhook_field() {
+        use crate::config::Secret;
+        let slack = |url: &str| NotificationTarget::Slack {
+            webhook_url: Secret::new(url),
+            triggers: None,
+        };
+        let http = crate::http::client().expect("http client");
+        for ok in [
+            "slack://hook:TA-TB-TC@webhook",
+            "slack://TA/TB/TC",
+            "https://hooks.slack.com/services/TA/TB/TC",
+        ] {
+            assert!(build_target("team", slack(ok), &http).is_ok(), "{ok}");
+        }
+        for bad in [
+            "slack://hook:TA-TB@webhook",
+            "discord://tok@id",
+            "hooks.slack.com/services/TA/TB/TC",
+        ] {
+            build_config_error("team", slack(bad));
+        }
+    }
+
+    #[test]
+    fn a_plain_http_gotify_target_warns_once_at_build() {
+        use crate::config::Secret;
+        let gotify = |url: &str| NotificationTarget::Gotify {
+            url: Secret::new(url),
+            app_token: Secret::new("GOTIFYSECRET"),
+            priority: None,
+            triggers: None,
+        };
+        let http = crate::http::client().expect("http client");
+        let out = capture_logs(|| {
+            assert!(build_target("push", gotify("http://h:8080"), &http).is_ok());
+        });
+        assert_eq!(out.matches("plain http").count(), 1, "{out}");
+        assert!(!out.contains("GOTIFYSECRET"), "{out}");
+
+        let out = capture_logs(|| {
+            assert!(build_target("push", gotify("https://h"), &http).is_ok());
+        });
+        assert!(!out.contains("plain http"), "{out}");
     }
 
     #[test]

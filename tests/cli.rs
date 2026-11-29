@@ -131,3 +131,54 @@ fn unknown_notification_type_is_a_config_error() {
     );
     let _ = std::fs::remove_file(&cfg);
 }
+
+/// A half-set Portainer backend fails at config load, before any Docker call.
+#[test]
+fn partial_portainer_env_is_a_config_error_before_docker() {
+    let cfg = temp_config("portainer-partial", "");
+    let out = Command::new(env!("CARGO_BIN_EXE_freshdock"))
+        .args(["--config", cfg.to_str().unwrap(), "check"])
+        .env("FRESHDOCK_PORTAINER_URL", "http://portainer:9000")
+        .env("FRESHDOCK_PORTAINER_API_KEY", "ptr_do_not_print")
+        // An endpoint id inherited from the parent would complete the config.
+        .env_remove("FRESHDOCK_PORTAINER_ENDPOINT_ID")
+        .output()
+        .expect("spawn freshdock binary");
+    assert!(
+        !out.status.success(),
+        "a half-configured Portainer backend must not fall back to local writes"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid Portainer config") && stderr.contains("endpoint_id"),
+        "expected a Portainer config error, got: {stderr}"
+    );
+    assert!(!stderr.contains("ptr_do_not_print"), "{stderr}");
+    let _ = std::fs::remove_file(&cfg);
+}
+
+/// Portainer mode under the nerdctl runtime fails at config load, before any runtime call.
+#[test]
+fn portainer_with_nerdctl_is_a_config_error_before_connecting() {
+    let cfg = temp_config(
+        "portainer-nerdctl",
+        "[settings]\nruntime = \"nerdctl\"\n\n[portainer]\nurl = \"http://portainer:9000\"\n\
+         api_key = \"ptr_do_not_print\"\nendpoint_id = 3\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_freshdock"))
+        .args(["--config", cfg.to_str().unwrap(), "check"])
+        .env_remove("FRESHDOCK_RUNTIME")
+        .output()
+        .expect("spawn freshdock binary");
+    assert!(
+        !out.status.success(),
+        "Portainer mode must not silently run against nerdctl"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Portainer mode needs the docker runtime"),
+        "expected a runtime config error, got: {stderr}"
+    );
+    assert!(!stderr.contains("ptr_do_not_print"), "{stderr}");
+    let _ = std::fs::remove_file(&cfg);
+}

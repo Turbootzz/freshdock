@@ -19,6 +19,7 @@
 - [Lifecycle hooks](lifecycle-hooks.md)
 - [Registry authentication](registry-auth.md)
 - [Deployment](deployment.md)
+- [Portainer mode](portainer.md)
 
 # Project & development
 
@@ -32,3 +33,4 @@
 - [Compose rollouts](manual-tests/compose-rollout.md)
 - [SMTP notifications](manual-tests/smtp.md)
 - [nerdctl runtime](manual-tests/nerdctl.md)
+- [Portainer mode](manual-tests/portainer.md)

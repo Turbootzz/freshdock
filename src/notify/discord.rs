@@ -1,6 +1,6 @@
 //! Discord backend: post a single embed to a Discord webhook URL. The embed's
-//! left-bar colour encodes the trigger (amber/green/red) so the severity reads
-//! at a glance; the text itself is the shared rendered message.
+//! left-bar colour encodes the trigger (amber/green/red/orange) so the severity
+//! reads at a glance; the text itself is the shared rendered message.
 
 use serde::Serialize;
 
@@ -30,6 +30,7 @@ fn color(trigger: Trigger) -> u32 {
         Trigger::Available => 0x00F1_C40F, // amber — informational
         Trigger::Succeeded => 0x002E_CC71, // green — good
         Trigger::Failed => 0x00E7_4C3C,    // red — bad
+        Trigger::Stale => 0x00E6_7E22,     // orange, needs attention
     }
 }
 
@@ -101,8 +102,9 @@ mod tests {
             color(Trigger::Available),
             color(Trigger::Succeeded),
             color(Trigger::Failed),
+            color(Trigger::Stale),
         ];
         let unique: std::collections::HashSet<_> = colors.iter().collect();
-        assert_eq!(unique.len(), 3, "trigger colours must be distinct");
+        assert_eq!(unique.len(), 4, "trigger colours must be distinct");
     }
 }

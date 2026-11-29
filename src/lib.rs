@@ -10,10 +10,14 @@ pub mod http;
 pub mod labels;
 pub mod nerdctl;
 pub mod notify;
+pub mod portainer;
 pub mod probe;
 pub mod registry;
 pub mod rollback;
 pub mod rollout;
 pub mod scheduler;
 pub mod selfid;
+pub mod stale;
+#[cfg(test)]
+mod testlog;
 pub mod updater;

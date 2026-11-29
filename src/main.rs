@@ -74,11 +74,14 @@ async fn main() -> Result<()> {
     let credentials = config.credentials;
     let settings = config.settings;
     let runtime = config.runtime;
+    let portainer = config.portainer;
 
     match cli.cmd {
-        Cmd::Check => commands::check::run(no_color, credentials, settings, runtime).await?,
+        Cmd::Check => {
+            commands::check::run(no_color, credentials, settings, runtime, portainer).await?
+        }
         Cmd::Recreate { name } => {
-            commands::recreate::run(name, credentials, settings, runtime).await?
+            commands::recreate::run(name, credentials, settings, runtime, portainer).await?
         }
         Cmd::Run {
             interval,
@@ -93,6 +96,7 @@ async fn main() -> Result<()> {
                 config.notifications,
                 settings,
                 runtime,
+                portainer,
             )
             .await?
         }

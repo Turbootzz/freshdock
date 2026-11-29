@@ -37,7 +37,25 @@ fn empty_ca_store_cause(error: &dyn std::error::Error) -> Option<String> {
 /// Build the shared client: rustls (via the `reqwest` Cargo features), a 30s
 /// timeout, and a `freshdock/{version}` user-agent.
 pub fn client() -> Result<reqwest::Client, HttpError> {
-    reqwest::Client::builder()
+    build(reqwest::Client::builder())
+}
+
+/// Connect budget for the redirect-free client, so an unreachable host fails fast.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The same client, but one that never follows a redirect, for a backend that
+/// sends a secret in a custom header.
+pub fn client_without_redirects() -> Result<reqwest::Client, HttpError> {
+    build(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT),
+    )
+}
+
+/// Apply the shared settings to `builder` and build it.
+fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, HttpError> {
+    builder
         .user_agent(concat!("freshdock/", env!("CARGO_PKG_VERSION")))
         .timeout(REQUEST_TIMEOUT)
         .build()

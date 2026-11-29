@@ -67,6 +67,13 @@ You are left running what you had before the update. If
 [`freshdock.notify=true`](notifications.md), a `failed` notification is sent with the
 reason and the archive it was restored from.
 
+## Portainer mode
+
+In [Portainer mode](portainer.md) the health gate runs the same way on every
+container the webhook replaced, with the same timings. There is no rollback:
+freshdock has read-only Docker access. A failed gate sends a `failed` notification
+saying so, and the same upstream digest is not fired again.
+
 ## Image cleanup
 
 A successful, health-passed update always removes the replaced **container** archive.

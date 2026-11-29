@@ -616,7 +616,7 @@ pub(crate) fn container_reference(mode: &str) -> Option<&str> {
 /// create time, older ones keep whatever was given. Prefixes shorter than 12
 /// characters are rejected — Docker's own short-id width — as too weak to
 /// attribute the reference to this container.
-fn network_mode_references(mode: &str, name: &str, full_id: &str) -> bool {
+pub(crate) fn network_mode_references(mode: &str, name: &str, full_id: &str) -> bool {
     let Some(reference) = container_reference(mode) else {
         return false;
     };

@@ -1105,3 +1105,38 @@ async fn an_unlabelled_container_is_refused_and_left_untouched() {
         "a refused container must not be archived either:\n{output}"
     );
 }
+
+// --- stale image alerts (issue #112) ---
+
+/// The stale sweep's build date comes from the daemon's `Created` field, so the
+/// real daemon's format has to parse, by image id and by reference alike.
+#[tokio::test]
+#[ignore = "needs-docker"]
+async fn an_image_build_date_is_read_from_the_daemon() {
+    let Some(docker) = connect_or_skip().await else {
+        return;
+    };
+    ensure_image(&docker, IMAGE)
+        .await
+        .expect("alpine available");
+    let id = image_id(&docker, IMAGE).await;
+
+    let fd = freshdock::docker::Docker::connect(std::sync::Arc::new(
+        freshdock::config::CredentialStore::default(),
+    ))
+    .await
+    .expect("freshdock docker connect");
+    let built = fd
+        .image_created(&id)
+        .await
+        .expect("inspect by image id")
+        .expect("alpine carries a build date");
+    assert!(
+        chrono::Datelike::year(&built) >= 2013 && built <= chrono::Utc::now(),
+        "implausible build date {built}"
+    );
+    assert_eq!(
+        fd.image_created(IMAGE).await.expect("inspect by reference"),
+        Some(built)
+    );
+}

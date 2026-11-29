@@ -4,13 +4,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
 
-use crate::config::{CredentialStore, ResolvedSettings, Runtime, RuntimeSettings};
-use crate::docker::Docker;
+use crate::config::{CredentialStore, PortainerConfig, ResolvedSettings, Runtime, RuntimeSettings};
+use crate::docker::check::DockerCheck;
 use crate::docker::recreate::{Cleanup, DockerOps, recreate_with_health};
+use crate::docker::{Docker, container_name};
 use crate::errors::AppError;
 use crate::health::{Clock, HealthConfig, HealthProbe, TokioClock};
-use crate::labels::{self, Mode};
+use crate::labels::{self, Mode, Policy};
 use crate::nerdctl::Nerdctl;
+use crate::portainer::redeploy::{
+    RedeployOutcome, RedeployRequest, RedeployTiming, Target, find_target, health_text, redeploy,
+};
+use crate::portainer::{PortainerApi, PortainerClient};
 use crate::rollout::{self, RolloutConfig, RolloutReport, RolloutStep};
 use crate::updater::RecreateOutcome;
 
@@ -27,6 +32,12 @@ pub enum RecreateError {
         enabled: bool,
         mode: Mode,
     },
+    /// Portainer mode only redeploys a running container.
+    #[error("refusing to recreate {container}: no running container has that name or id")]
+    NotRunning { container: String },
+    /// The daemon listed the container without an id, so the webhook cannot be bound to it.
+    #[error("refusing to recreate {container}: the daemon reported no container id for it")]
+    NoId { container: String },
 }
 
 /// Recreate a single container by name, health-gated: inspect → pull → stop →
@@ -57,11 +68,25 @@ pub async fn run(
     credentials: Arc<CredentialStore>,
     settings: ResolvedSettings,
     runtime: RuntimeSettings,
+    portainer: Option<PortainerConfig>,
 ) -> Result<(), AppError> {
     let health = HealthConfig::default();
     match runtime.runtime {
         Runtime::Docker => {
             let docker = Docker::connect(credentials).await?;
+            if let Some(p) = portainer {
+                let api = PortainerClient::new(crate::http::client_without_redirects()?, &p);
+                return run_portainer(
+                    &docker,
+                    &api,
+                    &RedeployTiming::new(p.deploy_timeout),
+                    &health,
+                    &TokioClock,
+                    &name,
+                    settings,
+                )
+                .await;
+            }
             run_with(
                 &docker,
                 &name,
@@ -107,19 +132,7 @@ pub async fn run_with(
     let spec = docker.inspect(name).await?;
 
     let empty: HashMap<String, String> = HashMap::new();
-    let policy = labels::parse_policy(spec.labels().unwrap_or(&empty), settings.policy_defaults())?;
-    if !policy.enabled || policy.mode == Mode::Off {
-        return Err(RecreateError::NotOptedIn {
-            container: name.to_owned(),
-            enabled: policy.enabled,
-            mode: policy.mode,
-        }
-        .into());
-    }
-
-    for note in labels::watchtower_diagnostics(spec.labels().unwrap_or(&empty)) {
-        warn!(container = %name, %note, "watchtower label");
-    }
+    let policy = opted_in(spec.labels().unwrap_or(&empty), name, settings)?;
 
     // A compose member is rolled out with the rest of its project (#78); the
     // operator named one container, but the stack is the unit of work.
@@ -193,6 +206,104 @@ pub async fn run_with(
                 "recreate skipped by the pre-update hook — container left unchanged"
             );
             println!("recreate skipped for {name}: {reason} — container left unchanged");
+        }
+    }
+    Ok(())
+}
+
+/// The opt-in gate shared by both backends, plus the watchtower label notes.
+fn opted_in(
+    container_labels: &HashMap<String, String>,
+    name: &str,
+    settings: ResolvedSettings,
+) -> Result<Policy, AppError> {
+    let policy = labels::parse_policy(container_labels, settings.policy_defaults())?;
+    if !policy.enabled || policy.mode == Mode::Off {
+        return Err(RecreateError::NotOptedIn {
+            container: name.to_owned(),
+            enabled: policy.enabled,
+            mode: policy.mode,
+        }
+        .into());
+    }
+
+    for note in labels::watchtower_diagnostics(container_labels) {
+        warn!(container = %name, %note, "watchtower label");
+    }
+    Ok(policy)
+}
+
+/// `recreate` in Portainer mode (#114): the same gate, then a webhook redeploy; no rollback.
+pub async fn run_portainer<D>(
+    docker: &D,
+    api: &dyn PortainerApi,
+    timing: &RedeployTiming,
+    health: &HealthConfig,
+    clock: &impl Clock,
+    name: &str,
+    settings: ResolvedSettings,
+) -> Result<(), AppError>
+where
+    D: DockerCheck + HealthProbe + Sync,
+{
+    let running = docker.list_running().await?;
+    let Some(container) = find_target(&running, Target::Lookup(name)) else {
+        return Err(RecreateError::NotRunning {
+            container: name.to_owned(),
+        }
+        .into());
+    };
+    let empty = HashMap::new();
+    let policy = opted_in(
+        container.labels.as_ref().unwrap_or(&empty),
+        &container_name(container),
+        settings,
+    )?;
+    if policy.hooks.post_update.is_some() {
+        warn!(container = %name, "the post-update hook is not run in Portainer mode");
+    }
+    if policy.cleanup || settings.prune_dangling {
+        warn!(container = %name, "cleanup and prune_dangling are ignored in Portainer mode");
+    }
+    let own_id_prefix = crate::selfid::own_container_id_prefix();
+    // The full id of the container that passed the gate, so a same-named swap cannot be fired.
+    let Some(checked_id) = container.id.clone().filter(|id| !id.is_empty()) else {
+        return Err(RecreateError::NoId {
+            container: name.to_owned(),
+        }
+        .into());
+    };
+    let req = RedeployRequest {
+        target: Target::Id(&checked_id),
+        compose_aware: settings.compose_aware,
+        expect_new_image: false,
+        own_id_prefix: own_id_prefix.as_deref(),
+    };
+    match redeploy(docker, api, timing, health, clock, req).await? {
+        RedeployOutcome::Updated { replaced, .. } => {
+            info!(container = %name, replaced = replaced.len(), "recreate through Portainer complete");
+            println!("redeployed {name} through Portainer; replaced and healthy:");
+            for r in &replaced {
+                println!("  {}: new id {}", r.name, r.new_id);
+            }
+        }
+        RedeployOutcome::Skipped { reason, .. } => {
+            info!(container = %name, %reason, "recreate through Portainer skipped");
+            println!("recreate skipped for {name}: {reason}; nothing was changed");
+        }
+        RedeployOutcome::Unhealthy {
+            container, health, ..
+        } => {
+            warn!(container = %name, unhealthy = %container, "recreate through Portainer unhealthy; not rolled back");
+            println!(
+                "recreate failed for {name}: Portainer redeployed it but {container} is unhealthy \
+                 ({}); freshdock has read-only Docker access and did not roll back",
+                health_text(health)
+            );
+        }
+        RedeployOutcome::NotLanded { cause, .. } => {
+            warn!(container = %name, %cause, "recreate through Portainer did not land");
+            println!("recreate failed for {name}: {cause}");
         }
     }
     Ok(())
@@ -466,5 +577,263 @@ mod tests {
             watch_all(),
         )
         .await;
+    }
+
+    // --- Portainer mode (issue #114) ---
+
+    use crate::docker::container::ContainerInfo;
+    use crate::portainer::{PortainerError, Stack, TriggerResult, Webhook, WebhookToken};
+
+    /// The read-only daemon: one container, whose id the fake Portainer swaps.
+    struct ReadOnlyNode(Arc<std::sync::Mutex<Vec<ContainerInfo>>>);
+
+    #[async_trait]
+    impl DockerCheck for ReadOnlyNode {
+        /// The shared container list.
+        async fn list_running(&self) -> Result<Vec<ContainerInfo>, DockerError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        /// Never needed by a Portainer recreate.
+        async fn inspect_image(
+            &self,
+            _image: &str,
+        ) -> Result<crate::docker::check::LocalImage, DockerError> {
+            unreachable!("a Portainer recreate inspects no image")
+        }
+        /// Never needed by a Portainer recreate.
+        async fn container_image(
+            &self,
+            _id: &str,
+        ) -> Result<crate::docker::check::ContainerImage, DockerError> {
+            unreachable!("a Portainer recreate inspects no container image")
+        }
+    }
+
+    #[async_trait]
+    impl HealthProbe for ReadOnlyNode {
+        /// Every replacement is healthy.
+        async fn probe_state(&self, _id: &str) -> Result<ContainerRuntimeState, DockerError> {
+            Ok(ContainerRuntimeState::HealthHealthy)
+        }
+    }
+
+    /// A Portainer with one container webhook that replaces the container when fired.
+    struct OneHook {
+        running: Arc<std::sync::Mutex<Vec<ContainerInfo>>>,
+        fired: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PortainerApi for OneHook {
+        /// No stacks.
+        async fn stacks(&self) -> Result<Vec<Stack>, PortainerError> {
+            Ok(Vec::new())
+        }
+        /// Never asked for: there is no stack.
+        async fn stack(&self, _id: u64) -> Result<Stack, PortainerError> {
+            unreachable!("no stack exists")
+        }
+        /// The one webhook, for any container.
+        async fn container_webhook(
+            &self,
+            _container_id: &str,
+        ) -> Result<Option<WebhookToken>, PortainerError> {
+            Ok(WebhookToken::parse("6d5c8f0e-1111-4222-8333-944455556666"))
+        }
+        /// Count the POST and give the container a new id.
+        async fn trigger(&self, _hook: &Webhook) -> Result<TriggerResult, PortainerError> {
+            self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for c in self.running.lock().unwrap().iter_mut() {
+                c.id = Some("new-id".into());
+            }
+            Ok(TriggerResult::Accepted)
+        }
+    }
+
+    /// Recreate `c` (labelled `labels`) through the fakes; returns the result and POST count.
+    async fn portainer_recreate(labels: &[(&str, &str)]) -> (Result<(), AppError>, usize) {
+        let running = Arc::new(std::sync::Mutex::new(vec![ContainerInfo {
+            names: Some(vec!["/c".into()]),
+            id: Some("old-id".into()),
+            image_id: Some("img".into()),
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..Default::default()
+        }]));
+        let api = OneHook {
+            running: running.clone(),
+            fired: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let result = run_portainer(
+            &ReadOnlyNode(running),
+            &api,
+            &RedeployTiming::new(std::time::Duration::from_secs(60)),
+            &HealthConfig::default(),
+            &TokioClock,
+            "c",
+            ResolvedSettings::default(),
+        )
+        .await;
+        (result, api.fired.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// A daemon whose first listing differs from every later one.
+    struct ShiftingNode {
+        first: std::sync::Mutex<Option<Vec<ContainerInfo>>>,
+        later: Vec<ContainerInfo>,
+    }
+
+    #[async_trait]
+    impl DockerCheck for ShiftingNode {
+        /// The first listing once, then the later one.
+        async fn list_running(&self) -> Result<Vec<ContainerInfo>, DockerError> {
+            Ok(self
+                .first
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| self.later.clone()))
+        }
+        /// Never needed by a Portainer recreate.
+        async fn inspect_image(
+            &self,
+            _image: &str,
+        ) -> Result<crate::docker::check::LocalImage, DockerError> {
+            unreachable!("a Portainer recreate inspects no image")
+        }
+        /// Never needed by a Portainer recreate.
+        async fn container_image(
+            &self,
+            _id: &str,
+        ) -> Result<crate::docker::check::ContainerImage, DockerError> {
+            unreachable!("a Portainer recreate inspects no container image")
+        }
+    }
+
+    #[async_trait]
+    impl HealthProbe for ShiftingNode {
+        /// Never reached: nothing is fired.
+        async fn probe_state(&self, _id: &str) -> Result<ContainerRuntimeState, DockerError> {
+            unreachable!("nothing is fired")
+        }
+    }
+
+    /// A container named `c` with this id and labels.
+    fn named_c(id: &str, labels: &[(&str, &str)]) -> ContainerInfo {
+        ContainerInfo {
+            names: Some(vec!["/c".into()]),
+            id: Some(id.into()),
+            image_id: Some("img".into()),
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    /// The webhook is bound to the container that passed the gate, not to its name.
+    #[tokio::test(start_paused = true)]
+    async fn portainer_recreate_never_fires_for_a_same_named_replacement() {
+        let node = ShiftingNode {
+            first: std::sync::Mutex::new(Some(vec![named_c(
+                "checked-id",
+                &[("freshdock.enable", "true")],
+            )])),
+            later: vec![named_c("other-id", &[("freshdock.enable", "false")])],
+        };
+        let api = OneHook {
+            running: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fired: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let result = run_portainer(
+            &node,
+            &api,
+            &RedeployTiming::new(std::time::Duration::from_secs(60)),
+            &HealthConfig::default(),
+            &TokioClock,
+            "c",
+            ResolvedSettings::default(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(api.fired.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A container listed without an id is refused rather than looked up by name.
+    #[tokio::test(start_paused = true)]
+    async fn portainer_recreate_refuses_a_container_without_an_id() {
+        let mut c = named_c("", &[("freshdock.enable", "true")]);
+        c.id = None;
+        let node = ShiftingNode {
+            first: std::sync::Mutex::new(None),
+            later: vec![c],
+        };
+        let api = OneHook {
+            running: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fired: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let result = run_portainer(
+            &node,
+            &api,
+            &RedeployTiming::new(std::time::Duration::from_secs(60)),
+            &HealthConfig::default(),
+            &TokioClock,
+            "c",
+            ResolvedSettings::default(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::Recreate(RecreateError::NoId { .. }))),
+            "{result:?}"
+        );
+        assert_eq!(api.fired.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The opt-in gate applies in Portainer mode too, before any webhook.
+    #[tokio::test(start_paused = true)]
+    async fn portainer_recreate_refuses_a_container_that_is_not_opted_in() {
+        let (result, fired) = portainer_recreate(&[("freshdock.mode", "live")]).await;
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Recreate(RecreateError::NotOptedIn { .. }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fired, 0);
+    }
+
+    /// What Portainer mode cannot do for a manual recreate is said, not dropped.
+    #[tokio::test(start_paused = true)]
+    async fn portainer_recreate_warns_about_post_update_hooks_and_cleanup() {
+        let (logs, _guard) = crate::testlog::capture();
+        let (result, _) = portainer_recreate(&[
+            ("freshdock.enable", "true"),
+            ("freshdock.lifecycle.post-update", "/warm-cache.sh"),
+            ("freshdock.cleanup", "true"),
+        ])
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let text = logs.text();
+        assert!(text.contains("post-update hook is not run"), "{text}");
+        assert!(
+            text.contains("cleanup and prune_dangling are ignored"),
+            "{text}"
+        );
+    }
+
+    /// An opted-in container is redeployed through its webhook, even on the same image.
+    #[tokio::test(start_paused = true)]
+    async fn portainer_recreate_fires_the_webhook_for_an_opted_in_container() {
+        let (result, fired) = portainer_recreate(&[("freshdock.enable", "true")]).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fired, 1);
     }
 }

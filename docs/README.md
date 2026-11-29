@@ -20,7 +20,7 @@ how it works, down to every label, flag, and environment variable.
 - [**CLI reference**](cli-reference.md): `check`, `recreate`, `run`, and every flag.
 - [**Scheduling & modes**](scheduling.md): update modes and cron syntax.
 - [**Compose projects**](compose.md): a Compose stack updated as one unit, with one-shot migrations and `depends_on` ordering.
-- [**Notifications**](notifications.md): webhook, Discord, Telegram, SMTP.
+- [**Notifications**](notifications.md): webhook, Discord, Telegram, SMTP, Gotify, Slack.
 - [**Health gating & rollback**](health-and-rollback.md): the recreate lifecycle and image cleanup.
 - [**Lifecycle hooks**](lifecycle-hooks.md): pre-update and post-update commands.
 - [**Registry authentication**](registry-auth.md): private registries and credentials.

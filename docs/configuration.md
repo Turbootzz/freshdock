@@ -25,6 +25,7 @@ the [CLI reference](cli-reference.md).
 - [`[settings]`](#settings)
 - [`[registry.<name>]`](#registryname)
 - [`[notifications.<name>]`](#notificationsname)
+- [`[portainer]`](#portainer)
 - [A complete example](#a-complete-example)
 
 ---
@@ -41,7 +42,8 @@ these Docker labels, set in compose under `labels:` or with `docker run --label`
 | `freshdock.enable` | `true` / `false` | `false` (`true` under [`watch_all`](#watching-every-container)) | Master switch. Without `true`, the container is invisible to freshdock and every other label is ignored. Under [`watch_all`](#watching-every-container) an absent label counts as enabled (the other labels then apply as usual) and `false` is the explicit opt-out. |
 | `freshdock.mode` | `live` / `nightly` / `weekly` / `monthly` / `watch` / `off` | `watch` (or `[settings] default_mode`) | How and when this container updates. See [scheduling](scheduling.md). |
 | `freshdock.schedule` | 5-field cron | the mode's default | Override the cron for a calendar mode. Ignored for `live` / `watch` / `off`. See [cron syntax](scheduling.md#cron-syntax). |
-| `freshdock.notify` | `true` / `false` | `false` | Emit notifications for this container's update events. Requires a configured `[notifications.*]` target. See [notifications](notifications.md). |
+| `freshdock.notify` | `true` / `false` | `false` (`true` under [`notify_all`](notifications.md#notifying-for-every-container)) | Emit notifications for this container's update events. Requires a configured `[notifications.*]` target. An explicit `false` also keeps the container out of [stale image alerts](scheduling.md#stale-image-alerts). See [notifications](notifications.md). |
+| `freshdock.stale-days` | whole days | `[settings] stale_days` (else off) | Alert when the image this container runs was built at least this many days ago. Works on its own, without the fleet setting or `freshdock.notify=true`; `0` excludes the container. An invalid value turns the check off for this container and logs a warning, but never blocks its updates. See [stale image alerts](scheduling.md#stale-image-alerts). |
 | `freshdock.cleanup` | `true` / `false` | `[settings] cleanup` (else `false`) | After a healthy update, remove the image the *old* container ran. Overrides the global `[settings] cleanup`. See [health & cleanup](health-and-rollback.md#image-cleanup). |
 | `freshdock.lifecycle.pre-update` | shell command | *(none)* | Exec'd (`sh -c`) in the old container before it is stopped; a non-zero exit, timeout, or exec failure skips the update. See [lifecycle hooks](lifecycle-hooks.md). |
 | `freshdock.lifecycle.pre-update-timeout` | seconds | `60` | Time budget for the pre-update hook; `0` disables the timeout. |
@@ -143,19 +145,27 @@ by `_`.
 | `FRESHDOCK_CONFIG` | config file path | The `--config` flag wins over it. |
 | `FRESHDOCK_REGISTRY_<NAME>_USERNAME` | `[registry.<name>] username` | `<NAME>` is an alias (`DOCKERHUB`, `GHCR`, `QUAY`, `LSCR`). Hosts with dots can't be expressed unambiguously; configure those in the file. |
 | `FRESHDOCK_REGISTRY_<NAME>_TOKEN` | `[registry.<name>] token` | A token, with or without a username, is enough to create a registry entry from the environment alone. |
-| `FRESHDOCK_NOTIFY_<NAME>_URL` | declares a notification target | A [shoutrrr-style URL](notifications.md#declaring-targets-from-the-environment) (`discord://`, `telegram://`, `smtp://`, or `https://`) creates the target from the environment alone. A bad URL warns and is skipped. |
-| `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | an env-declared target's `triggers` | Optional comma list of `available,succeeded,failed`; omit for all three. Pairs with the `_URL` variable. |
+| `FRESHDOCK_NOTIFY_<NAME>_URL` | declares a notification target | A [shoutrrr-style URL](notifications.md#declaring-targets-from-the-environment) (`discord://`, `telegram://`, `smtp://`, `gotify://`, `slack://`, or `https://`) creates the target from the environment alone. A bad URL warns and is skipped. |
+| `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | an env-declared target's `triggers` | Optional comma list of `available,succeeded,failed,stale`; omit for all four. Pairs with the `_URL` variable. |
 | `FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN` | a Telegram target's `bot_token` | Overrides the secret on an already-declared target (file or `_URL`). |
 | `FRESHDOCK_NOTIFY_<NAME>_PASSWORD` | an SMTP target's `password` | Same: overrides the secret on an already-declared target. |
+| `FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN` | a Gotify target's `app_token` | Same: overrides the secret on an already-declared target. |
 | `FRESHDOCK_DEFAULT_MODE` | `[settings] default_mode` | One of `live`/`nightly`/`weekly`/`monthly`/`watch`/`off`. An invalid value warns and the file value (else `watch`) applies. |
 | `FRESHDOCK_WATCH_ALL` | `[settings] watch_all` | `true`/`false`/`1`/`0`, case-insensitive. Treats every running container as enabled unless it opts out. See [watching every container](#watching-every-container). |
+| `FRESHDOCK_NOTIFY_ALL` | `[settings] notify_all` | `true`/`false`/`1`/`0`, case-insensitive. Every enabled container notifies unless it sets `freshdock.notify=false`. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `FRESHDOCK_COMPOSE_AWARE` | `[settings] compose_aware` | `true`/`false`/`1`/`0`, case-insensitive. On by default. Rolls a Compose project out as one unit. See [Compose projects](compose.md). |
 | `FRESHDOCK_ONE_SHOT_TIMEOUT` | `[settings] one_shot_timeout` | Whole number of seconds a compose one-shot may run before the rollout gives up. Default `600`. An invalid value warns and the file value applies. |
 | `FRESHDOCK_RUNTIME` | `[settings] runtime` | `docker` (default) or `nerdctl`, case-insensitive. An invalid value stops freshdock at startup, naming the setting. See [nerdctl](deployment.md#with-nerdctl-containerd). |
 | `FRESHDOCK_NERDCTL_PATH` | `[settings] nerdctl_path` | The nerdctl binary. Default: `nerdctl` on `PATH`. Only read when the runtime is `nerdctl`. |
 | `FRESHDOCK_CONTAINERD_NAMESPACE` | `[settings] containerd_namespace` | The containerd namespace nerdctl works in. Default `default`, as for nerdctl itself. |
+| `FRESHDOCK_STALE_DAYS` | `[settings] stale_days` | Whole number of days. Unset or `0` is off. An invalid value warns and the file value applies. See [stale image alerts](scheduling.md#stale-image-alerts). |
+| `FRESHDOCK_STALE_REMINDER_DAYS` | `[settings] stale_reminder_days` | Whole number of days between two stale alerts for one container, at least `1`. Default `7`. An invalid value (or `0`) warns and the file value applies. |
 | `FRESHDOCK_CLEANUP` | `[settings] cleanup` | `true`/`false`/`1`/`0`, case-insensitive. An invalid value warns and the file value applies. |
 | `FRESHDOCK_PRUNE_DANGLING` | `[settings] prune_dangling` | Same boolean forms as `FRESHDOCK_CLEANUP`. |
+| `FRESHDOCK_PORTAINER_URL` | `[portainer] url` | Turns on [Portainer mode](portainer.md) together with the next two. Set all three or none; a partial or invalid set is a startup error. |
+| `FRESHDOCK_PORTAINER_API_KEY` | `[portainer] api_key` | API key of a Portainer user with read-only access. Redacted in logs. |
+| `FRESHDOCK_PORTAINER_ENDPOINT_ID` | `[portainer] endpoint_id` | Portainer environment id of the Docker host freshdock watches. |
+| `FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT` | `[portainer] deploy_timeout` | Seconds to wait for one redeploy. Default `600`. An invalid value warns and the file value applies. |
 | `FRESHDOCK_INTERVAL`, `FRESHDOCK_TICK`, `FRESHDOCK_STOP_TIMEOUT` | the `run` flags of the same name | The flag wins over the env var. An invalid value is a startup error (it *is* the flag). See the [CLI reference](cli-reference.md#freshdock-run). |
 | `NO_COLOR` | `--no-color` | Any non-empty value disables colored output. |
 | `RUST_LOG` | log verbosity | e.g. `info`, `freshdock=debug`, `trace`. Default `info`. |
@@ -186,13 +196,13 @@ When present, it is resolved in this order:
 An explicit path (flag or env) that doesn't exist is an error; a missing default
 `./freshdock.toml` is fine (you get an empty config). Secrets in the file are
 redacted in all log output, even at `RUST_LOG=trace`. Registry tokens, Telegram
-bot tokens, and SMTP passwords can come from
-[environment variables](#environment-variables) instead; a webhook or Discord URL
-stays in the file unless the whole target is declared with
+bot tokens, SMTP passwords, and Gotify app tokens can come from
+[environment variables](#environment-variables) instead; a webhook, Discord, or
+Slack URL stays in the file unless the whole target is declared with
 `FRESHDOCK_NOTIFY_<NAME>_URL`.
 
-The file has three top-level tables, all optional: `[settings]`, `[registry.*]`,
-and `[notifications.*]`. A key freshdock does not know is a startup error naming
+The file has four top-level tables, all optional: `[settings]`, `[registry.*]`,
+`[notifications.*]`, and `[portainer]`. A key freshdock does not know is a startup error naming
 the key and its line, so a typo like `watch_al` cannot silently turn a setting
 off. The environment layer is more forgiving: an unrecognised `FRESHDOCK_*`
 variable is a startup warning naming the variable, and freshdock carries on.
@@ -207,8 +217,11 @@ that overrides it.
 default_mode   = "watch"   # fallback mode; invalid value falls back to watch
 watch_all        = false   # true: every running container counts as enabled unless it opts out
                            # (enable=false, watchtower enable=false, mode=off)
+notify_all       = false   # true: every enabled container notifies unless freshdock.notify=false
 compose_aware    = true    # roll a Compose project out as one unit
 one_shot_timeout = 600     # seconds a compose one-shot may run before the rollout gives up
+# stale_days     = 60      # alert when a running image is this many days old (unset = off)
+stale_reminder_days = 7    # repeat a stale alert at most this often per container
 cleanup          = false   # remove the replaced image after a healthy update
 prune_dangling   = false   # daemon-wide dangling-image prune after each update (no per-container label)
 runtime          = "docker" # or "nerdctl": containerd through the nerdctl CLI (rootful only)
@@ -220,11 +233,14 @@ containerd_namespace = "default" # the containerd namespace nerdctl works in
 |---|---|---|---|---|
 | `default_mode` | `FRESHDOCK_DEFAULT_MODE` | string (a mode name) | unset, so `watch` | Applied to enabled containers without a `freshdock.mode` label. A `freshdock.mode` label always overrides it. |
 | `watch_all` | `FRESHDOCK_WATCH_ALL` | bool | `false` | Enables every running container unless it opts out, and gives those containers `default_mode` (else `watch`). See [watching every container](#watching-every-container). |
+| `notify_all` | `FRESHDOCK_NOTIFY_ALL` | bool | `false` | Default for `freshdock.notify` on every enabled container. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `compose_aware` | `FRESHDOCK_COMPOSE_AWARE` | bool | `true` | Treats a Compose project as one update unit: re-runs the one-shots it waits on, updates in `depends_on` order, and aborts if a one-shot fails. See [Compose projects](compose.md). |
 | `one_shot_timeout` | `FRESHDOCK_ONE_SHOT_TIMEOUT` | integer (seconds) | `600` | How long a compose one-shot may run before the rollout aborts. Raise it for slow migrations. |
+| `stale_days` | `FRESHDOCK_STALE_DAYS` | integer (days) | unset (off) | Alert when a running image was built at least this long ago. `0` is off. A `freshdock.stale-days` label overrides it. See [stale image alerts](scheduling.md#stale-image-alerts). |
+| `stale_reminder_days` | `FRESHDOCK_STALE_REMINDER_DAYS` | integer (days) | `7` | Minimum days between two stale alerts for one container. `0` warns and uses `7`. |
 | `cleanup` | `FRESHDOCK_CLEANUP` | bool | `false` | Default for `freshdock.cleanup`. Best-effort; a shared image in use elsewhere is kept, and a cleanup failure never fails the update. |
 | `prune_dangling` | `FRESHDOCK_PRUNE_DANGLING` | bool | `false` | Daemon-wide; prunes untagged images after a success. Best-effort. No per-container label. |
-| `runtime` | `FRESHDOCK_RUNTIME` | `docker` or `nerdctl` | `docker` | `docker` talks to the Docker API (Docker, or Podman's compatible socket). `nerdctl` drives containerd through the nerdctl CLI and turns `compose_aware` off. See [nerdctl](deployment.md#with-nerdctl-containerd). |
+| `runtime` | `FRESHDOCK_RUNTIME` | `docker` or `nerdctl` | `docker` | `docker` talks to the Docker API (Docker, or Podman's compatible socket). `nerdctl` drives containerd through the nerdctl CLI and turns `compose_aware` off. [Portainer mode](portainer.md) needs `docker`. See [nerdctl](deployment.md#with-nerdctl-containerd). |
 | `nerdctl_path` | `FRESHDOCK_NERDCTL_PATH` | string (path) | `nerdctl` | The nerdctl binary, looked up on `PATH` unless a path is given. |
 | `containerd_namespace` | `FRESHDOCK_CONTAINERD_NAMESPACE` | string | `default` | The containerd namespace to manage. freshdock sees only containers in this namespace. |
 
@@ -263,8 +279,9 @@ One table per target, selected by `type`. A target can equally be declared from
 the environment with
 [`FRESHDOCK_NOTIFY_<NAME>_URL`](notifications.md#declaring-targets-from-the-environment);
 the file form below is for when you'd rather keep it in config. Every target may
-set an optional `triggers` list to subscribe to a subset of events; omit it (or
-use `[]`) to receive all three (`available`, `succeeded`, `failed`). Payload
+set an optional `triggers` list to subscribe to a subset of events; omit it to
+receive all four (`available`, `succeeded`, `failed`, `stale`), or use `[]` to
+receive none. Payload
 formats and the event/mode matrix are documented in
 [notifications.md](notifications.md).
 
@@ -272,7 +289,7 @@ formats and the event/mode matrix are documented in
 [notifications.ops-webhook]
 type = "webhook"
 url  = "https://example.com/hooks/freshdock"
-# triggers omitted: all of available, succeeded, failed
+# triggers omitted: all of available, succeeded, failed, stale
 
 [notifications.discord]
 type        = "discord"
@@ -295,6 +312,16 @@ from     = "freshdock@example.com"
 to       = ["admin@example.com"]      # non-empty list
 tls      = "starttls"                 # starttls (default) | implicit (465) | none
 triggers = ["succeeded", "failed"]
+
+[notifications.gotify]
+type      = "gotify"
+url       = "https://push.example.com"  # base URL, subpath allowed
+app_token = "AbCdEf.123"              # or FRESHDOCK_NOTIFY_GOTIFY_APP_TOKEN
+priority  = 5                         # optional; omitted uses the app default
+
+[notifications.slack]
+type        = "slack"
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
 ```
 
 Per-type keys:
@@ -304,10 +331,36 @@ Per-type keys:
 | `webhook` | `url` (secret) | Generic JSON POST. |
 | `discord` | `webhook_url` (secret) | Posts a coloured embed. |
 | `telegram` | `bot_token` (secret), `chat_id` | Plain-text message via the Bot API. |
+| `gotify` | `url` (secret), `app_token` (secret), `priority`? | `url` is the server base URL (subpath allowed). `priority` is 0 to 255; omitted uses the application's default. The token is sent in the `X-Gotify-Key` header; redirects are not followed. |
+| `slack` | `webhook_url` (secret) | An incoming webhook URL, or a `slack://` form as in the env URL. Bot tokens are not supported. |
 | `smtp` | `host`, `port`?, `username`?, `password`? (secret), `from`, `to` (list), `tls` (=`"starttls"`) | `tls` is `"starttls"` \| `"implicit"` \| `"none"` (plaintext, dev only, logged as a warning). An omitted `port` defaults from the mode: 587 (starttls), 465 (implicit), 25 (none); set it explicitly for a relay on another port (e.g. mailpit on 1025). The legacy `starttls = true\|false` maps to starttls/implicit; keeping both keys is fine when they agree, a contradictory pair is an error. `username`+`password` must be set together or both omitted (anonymous relay). |
 
-All targets also accept `triggers = ["available", "succeeded", "failed"]` (subset
-allowed).
+All targets also accept `triggers = ["available", "succeeded", "failed", "stale"]`
+(subset allowed).
+
+### `[portainer]`
+
+Opt-in [Portainer mode](portainer.md): updates are applied by Portainer webhooks
+(git stacks on CE, more kinds on BE), so freshdock needs only read-only Docker
+access. Leave the table out for the normal behaviour.
+
+```toml
+[portainer]
+url            = "http://portainer:9000"   # http or https; a path prefix is fine
+api_key        = "ptr_xxx"                 # or FRESHDOCK_PORTAINER_API_KEY
+endpoint_id    = 1                         # Portainer environment id of this host
+deploy_timeout = 600                       # seconds to wait for one redeploy
+```
+
+| Key | Env var | Type | Default | Notes |
+|---|---|---|---|---|
+| `url` | `FRESHDOCK_PORTAINER_URL` | string | none | `http://` or `https://`; no credentials, query or fragment. |
+| `api_key` | `FRESHDOCK_PORTAINER_API_KEY` | string (secret) | none | Sent on API reads only, never to a webhook. |
+| `endpoint_id` | `FRESHDOCK_PORTAINER_ENDPOINT_ID` | integer | none | At least `1`. |
+| `deploy_timeout` | `FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT` | integer (seconds) | `600` | `0` warns and uses the default. An invalid env value warns and the file value applies. |
+
+`url`, `api_key` and `endpoint_id` are set together or not at all; anything in
+between is a startup error rather than a silent fallback to Docker writes.
 
 ---
 

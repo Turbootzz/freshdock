@@ -74,6 +74,9 @@ The exclusion labels you already have keep working:
 `freshdock.mode=off` all opt a container back out. Explicit `freshdock.*` labels are
 unaffected: a `freshdock.mode=weekly` label still wins over `FRESHDOCK_DEFAULT_MODE`.
 
+Add `FRESHDOCK_NOTIFY_ALL=true` to get notifications for those containers too, as
+Watchtower sent them.
+
 freshdock excludes its own container from this, so it never tries to update itself.
 Detection and the custom-`hostname` caveat are covered in
 [watching every container](configuration.md#watching-every-container).
@@ -107,7 +110,8 @@ If you prefer clean labels, or need the finer-grained knobs, this is the native 
 | `--cleanup` / `WATCHTOWER_CLEANUP` | `[settings] cleanup = true`, `FRESHDOCK_CLEANUP=true`, or `freshdock.cleanup=true` per container | Off by default. Removes the *replaced image* after a healthy update; add `[settings] prune_dangling = true` (or `FRESHDOCK_PRUNE_DANGLING=true`) for a daemon-wide dangling prune. The replaced container archive is always removed regardless. |
 | `--remove-volumes` / `WATCHTOWER_REMOVE_VOLUMES` | *(no equivalent)* | freshdock never removes volumes; recreate preserves all mounts. |
 | `--rolling-restart` / `WATCHTOWER_ROLLING_RESTART` | *(not applicable)* | freshdock recreates one container at a time and health-gates each. |
-| `--notifications` + `WATCHTOWER_NOTIFICATION_URL` (shoutrrr) | `FRESHDOCK_NOTIFY_<NAME>_URL` (shoutrrr-style URL) or a `[notifications.<name>]` table | Near drop-in: `discord://token@id`, `telegram://token@telegram?chats=id`, `smtp://...`, or `https://...`. No file required. Add `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` to filter events. See [notifications](notifications.md#declaring-targets-from-the-environment). |
+| `--notifications` + `WATCHTOWER_NOTIFICATION_URL` (shoutrrr) | `FRESHDOCK_NOTIFY_<NAME>_URL` (shoutrrr-style URL) or a `[notifications.<name>]` table | Near drop-in: `discord://token@id`, `telegram://token@telegram?chats=id`, `smtp://...`, `gotify://host/token`, `slack://hook:token@webhook` (or the legacy `slack://a/b/c`), or `https://...`. One URL per variable, so split a space-separated list across several `<NAME>`s. No file required. Add `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` to filter events. See [notifications](notifications.md#declaring-targets-from-the-environment). |
+| *(notifies for every watched container)* | `FRESHDOCK_NOTIFY_ALL=true` or `[settings] notify_all = true` | Without it, only containers labelled `freshdock.notify=true` notify. With it, every enabled container does unless it sets `freshdock.notify=false`. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `WATCHTOWER_NOTIFICATIONS_LEVEL` / per-event config | per-target `triggers = ["available","succeeded","failed"]` | Subscribe each target to the events it cares about. |
 | `REPO_USER` / `REPO_PASS` (registry auth) | `FRESHDOCK_REGISTRY_*` env (or a `[registry.<name>]` table) | Per-registry credentials. An env token alone is enough; no file needed. |
 | `DOCKER_HOST` | `DOCKER_HOST` | The same standard Docker env var, with the same schemes: `unix://`, `tcp://`, `http://`, `https://`, `ssh://`. Unset, freshdock falls back to `/var/run/docker.sock` and then to Podman's sockets. |

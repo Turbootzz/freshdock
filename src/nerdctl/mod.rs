@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tracing::{debug, info, warn};
 
 use crate::config::{CredentialStore, RuntimeSettings};
@@ -454,6 +455,24 @@ impl<R: CommandRunner> DockerCheck for Nerdctl<R> {
             image_id,
         })
     }
+
+    /// The build date in the config blob of image id `image`, read with `ctr`.
+    async fn image_created(&self, image: &str) -> Result<Option<DateTime<Utc>>, DockerError> {
+        if !image.starts_with("sha256:") {
+            return Ok(None);
+        }
+        let blob = self.blob(image).await.map_err(|e| match e {
+            BlobError::Missing(e) => DockerError::NotFound(e),
+            BlobError::Failed(e) => DockerError::Runtime(e),
+        })?;
+        Ok(config_created(&blob))
+    }
+}
+
+/// The `created` timestamp of an image config blob; `None` when it has none.
+fn config_created(blob: &str) -> Option<DateTime<Utc>> {
+    let parsed: serde_json::Value = serde_json::from_str(blob).ok()?;
+    crate::docker::inspect::parse_created(parsed.get("created")?.as_str())
 }
 
 #[async_trait]
@@ -2307,6 +2326,35 @@ mod tests {
         let image: Vec<serde_json::Value> =
             serde_json::from_str(&fixture("nerdctl_image_inspect.json")).unwrap();
         serde_json::json!({"architecture": "amd64", "config": image[0]["Config"]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn image_created_reads_the_build_date_from_the_config_blob() {
+        use chrono::TimeZone;
+        let mut n = nerdctl(FakeRunner::default());
+        n.ctr = Some(FakeRunner::default().on(
+            "content get sha256:abc",
+            ok(r#"{"architecture":"amd64","created":"2025-04-16T14:50:31Z","config":{}}"#),
+        ));
+        assert_eq!(
+            n.image_created("sha256:abc").await.unwrap(),
+            Some(Utc.with_ymd_and_hms(2025, 4, 16, 14, 50, 31).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn image_created_is_none_without_a_date_or_an_image_id() {
+        let n = nerdctl(FakeRunner::default());
+        // The fixture config blob carries no `created`.
+        assert_eq!(n.image_created("sha256:abc").await.unwrap(), None);
+        assert_eq!(n.image_created("nginx:1.27").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn image_created_without_ctr_is_an_error() {
+        let mut n = nerdctl(FakeRunner::default());
+        n.ctr = None;
+        assert!(n.image_created("sha256:abc").await.is_err());
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use comfy_table::presets::{NOTHING, UTF8_FULL};
 use futures::future::join_all;
 use tracing::warn;
 
-use crate::config::{CredentialStore, ResolvedSettings, Runtime, RuntimeSettings};
+use crate::config::{CredentialStore, PortainerConfig, ResolvedSettings, Runtime, RuntimeSettings};
 use crate::docker::Docker;
 use crate::docker::check::DockerCheck;
 use crate::docker::container::ContainerInfo;
@@ -37,6 +37,7 @@ pub async fn run(
     store: Arc<CredentialStore>,
     settings: ResolvedSettings,
     runtime: RuntimeSettings,
+    portainer: Option<PortainerConfig>,
 ) -> Result<(), AppError> {
     // Built before the runtime connect so a missing CA store fails the start.
     let registry = OciRegistry::new(store.clone())?;
@@ -57,6 +58,9 @@ pub async fn run(
         table.add_row(Vec::from(row));
     }
     println!("{table}");
+    if let Some(p) = portainer {
+        println!("redeploy backend: portainer (endpoint {})", p.endpoint_id);
+    }
     Ok(())
 }
 

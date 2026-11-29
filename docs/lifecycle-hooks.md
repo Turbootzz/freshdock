@@ -87,6 +87,14 @@ Hooks never weaken the safety contract:
 - Rollback is still driven purely by the [health gate](health-and-rollback.md);
   hooks cannot cause or prevent a rollback.
 
+## Portainer mode
+
+[Portainer mode](portainer.md) has no Docker exec. A pre-update hook is a veto
+freshdock cannot consult, so it **blocks** the update of its own container, and the
+stack webhook of its stack (a container webhook is used instead when there is one).
+A blocked update is skipped and notified. A post-update hook is not run, and
+freshdock warns about it once per container.
+
 ## Watchtower equivalents
 
 The Watchtower hook labels are read directly, so a migrated container keeps working

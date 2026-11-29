@@ -26,6 +26,7 @@ Or with compose. The runnable stacks live in
 - [`registry-authenticated.yml`](https://github.com/Turbootzz/freshdock/blob/main/examples/compose/registry-authenticated.yml): private registry via env.
 - [`watch-all.yml`](https://github.com/Turbootzz/freshdock/blob/main/examples/compose/watch-all.yml): opt-out mode, every container included unless it opts out.
 - [`compose-project.yml`](https://github.com/Turbootzz/freshdock/blob/main/examples/compose/compose-project.yml): a stack with a one-shot migration, rolled out as one unit. See [Compose projects](compose.md).
+- [`portainer-readonly.yml`](https://github.com/Turbootzz/freshdock/blob/main/examples/compose/portainer-readonly.yml): read-only Docker access through a socket proxy, updates applied by Portainer webhooks. See [Portainer mode](portainer.md).
 
 ### Socket: read-only vs writable
 
@@ -33,6 +34,10 @@ Or with compose. The runnable stacks live in
 |---|---|
 | `watch` / `check` only (never recreates) | `:ro` is enough: `-v /var/run/docker.sock:/var/run/docker.sock:ro` |
 | Any updating mode (`live`/`nightly`/`weekly`/`monthly`, or `recreate`) | writable: `-v /var/run/docker.sock:/var/run/docker.sock` |
+| Updating modes with [Portainer mode](portainer.md) | read-only through a socket proxy with `POST=0`; Portainer webhooks apply the updates |
+
+`:ro` protects the socket file, not the Docker API: every API call still works
+through a socket mounted `:ro`. Only a filtering proxy makes the API read-only.
 
 ### Configuration: environment first
 
@@ -57,7 +62,10 @@ services:
 Add `FRESHDOCK_WATCH_ALL: "true"` to that block if you would rather not label each
 container: every running container is then included unless it opts out, on the mode
 set by `FRESHDOCK_DEFAULT_MODE`. See
-[watching every container](configuration.md#watching-every-container).
+[watching every container](configuration.md#watching-every-container). Add
+`FRESHDOCK_NOTIFY_ALL: "true"` as well to notify for all of them without a
+`freshdock.notify` label on each, see
+[notifying for every container](notifications.md#notifying-for-every-container).
 
 The full list is the [env-var table](configuration.md#environment-variables).
 
@@ -246,6 +254,8 @@ logs both.
   `recreate` in progress) is using, and `check` never cleans up at all.
 - **A misspelled `runtime`** (say `nerdcl`) stops freshdock at startup rather than
   falling back to Docker.
+- **[Portainer mode](portainer.md) is Docker only.** A `[portainer]` config with
+  `runtime = "nerdctl"` stops freshdock at startup.
 - **The running image is remembered from first sight.** containerd records a
   container's image by name only, so freshdock notes which image each container
   runs when it first lists it, before pulling anything, in
@@ -333,7 +343,7 @@ logs both.
 |---|---|
 | Plain Docker | Primary target. The API version is negotiated with your daemon at connect time; CI exercises the Docker engine shipped on GitHub's `ubuntu-latest` runners. |
 | Docker Desktop (Linux, macOS, Windows) | Supported. |
-| Portainer (CE and Business) | Supported via the same Docker socket. |
+| Portainer (CE and Business) | Supported via the same Docker socket. [Portainer mode](portainer.md) can apply updates through Portainer webhooks so freshdock needs only read-only Docker access (git stacks on CE; editor stacks and single containers on BE). |
 | Podman 4+ | Supported via the Docker-compatible socket (discovery below). |
 | containerd with nerdctl 2.3+ (rootful) | Supported with `runtime = "nerdctl"`, as a host binary running as root. Compose projects are updated one container at a time. See [below](#with-nerdctl-containerd). Rootless nerdctl is not supported yet. |
 | Docker Compose | A multi-service project is updated as one unit, in `depends_on` order. See [Compose projects](compose.md). |

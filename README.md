@@ -32,11 +32,12 @@ with a dead service.
 | **Health-gated rollback** | A container counts as updated only after its healthcheck passes, or after a grace period if it has none. If the new image fails to come up, the previous container is restored and you are notified. |
 | **Per-container modes** | Drive each container with Docker labels: `live`, `nightly`, `weekly`, `monthly`, `watch`, `off`. Mix them freely on one daemon. |
 | **Five registries** | Docker Hub, GHCR, Quay.io, lscr.io, and any OCI bearer-token registry, anonymous or authenticated. |
-| **Four notifiers** | Webhook, Discord, Telegram, and SMTP, each subscribable to the events it cares about. |
+| **Six notifiers** | Webhook, Discord, Telegram, SMTP, Gotify, and Slack, each subscribable to the events it cares about. `FRESHDOCK_NOTIFY_ALL=true` turns them on for every enabled container. |
 | **Lifecycle hooks** | Run commands inside the container around an update. A pre-update hook can veto or defer (exit 75); a post-update hook handles maintenance like cache clears. |
 | **Compose-aware rollouts** | A Compose project updates as one unit: the one-shot `migrate` service your app waits on is re-run before the new code starts, and a failed migration aborts the rollout. Read from Compose's own labels, no compose file needed. |
 | **VPN stacks survive updates** | Containers routed through another container's network (`network_mode: container:X`, the gluetun pattern) are re-attached after that container updates instead of being left offline. |
 | **Watchtower drop-in** | Reads `com.centurylinklabs.watchtower.*` labels (enable, monitor-only, lifecycle hooks) directly, so a fleet migrates without relabelling. `FRESHDOCK_WATCH_ALL=true` restores Watchtower's opt-out model, still on `watch` until `FRESHDOCK_DEFAULT_MODE` picks an updating mode. |
+| **Stale image alerts** | Opt in with `FRESHDOCK_STALE_DAYS=60` to hear about enabled containers (labelled, or all of them under `watch_all`, mode not `off`) whose image was built longer ago than that: one batched message, repeated at most weekly. Catches the forgotten deployment that never gets patched. |
 | **Optional cleanup** | Remove superseded images after a healthy update; optionally prune dangling images. |
 | **Single static binary** | Under 10 MB, no runtime dependencies. No JVM, no Go runtime, no 100 MB image to manage your homelab. |
 
@@ -124,7 +125,7 @@ Full label vocabulary and cron syntax:
 | [CLI reference](https://turbootzz.github.io/freshdock/cli-reference.html) | `check`, `recreate`, `run`, and all flags. |
 | [Scheduling & modes](https://turbootzz.github.io/freshdock/scheduling.html) | Update modes and cron syntax. |
 | [Compose projects](https://turbootzz.github.io/freshdock/compose.html) | A stack updated as one unit: one-shot migrations, `depends_on` ordering. |
-| [Notifications](https://turbootzz.github.io/freshdock/notifications.html) | Webhook, Discord, Telegram, SMTP. |
+| [Notifications](https://turbootzz.github.io/freshdock/notifications.html) | Webhook, Discord, Telegram, SMTP, Gotify, Slack. |
 | [Health & rollback](https://turbootzz.github.io/freshdock/health-and-rollback.html) | The recreate lifecycle and image cleanup. |
 | [Lifecycle hooks](https://turbootzz.github.io/freshdock/lifecycle-hooks.html) | Pre-update and post-update commands. |
 | [Registry auth](https://turbootzz.github.io/freshdock/registry-auth.html) | Private registries and credentials. |
@@ -153,7 +154,7 @@ forks, but none combine what matters for a small homelab:
 |---|---|
 | Plain Docker | Primary target. The API version is negotiated per daemon; CI exercises the Docker engine shipped on GitHub's `ubuntu-latest` runners. |
 | Docker Desktop (Linux, macOS, Windows) | Supported. |
-| Portainer (CE and Business) | Supported via the same Docker socket. |
+| Portainer (CE and Business) | Supported via the same Docker socket. [Portainer mode](https://turbootzz.github.io/freshdock/portainer.html) can apply updates through Portainer webhooks with read-only Docker access (git stacks on CE; editor stacks and single containers on BE). |
 | Podman 4+ | Supported via the Docker-compatible socket. |
 | containerd with nerdctl 2.3+ (rootful) | Supported with `FRESHDOCK_RUNTIME=nerdctl`, as a host binary running as root. Compose projects are updated one container at a time. |
 | Docker Compose | A project is updated as one unit: one-shot `service_completed_successfully` services are re-run first, the rest follow in `depends_on` order. Compose files are never read or written. |

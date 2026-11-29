@@ -14,7 +14,8 @@
 
 # ── Fleet-wide defaults ──────────────────────────────────────────────────────
 # Env alternatives: FRESHDOCK_DEFAULT_MODE, FRESHDOCK_WATCH_ALL,
-# FRESHDOCK_COMPOSE_AWARE, FRESHDOCK_ONE_SHOT_TIMEOUT, FRESHDOCK_CLEANUP,
+# FRESHDOCK_NOTIFY_ALL, FRESHDOCK_COMPOSE_AWARE, FRESHDOCK_ONE_SHOT_TIMEOUT,
+# FRESHDOCK_STALE_DAYS, FRESHDOCK_STALE_REMINDER_DAYS, FRESHDOCK_CLEANUP,
 # FRESHDOCK_PRUNE_DANGLING (env wins over the file).
 
 # [settings]
@@ -22,8 +23,13 @@
 #                            # label: live | nightly | weekly | monthly | watch | off
 # watch_all        = false   # true: every running container counts as enabled unless
 #                            # it opts out (freshdock.enable=false, watchtower enable=false, mode=off)
+# notify_all       = false   # true: every enabled container notifies unless
+#                            # it sets freshdock.notify=false
 # compose_aware    = true    # roll a Compose project out as one unit
 # one_shot_timeout = 600     # seconds a compose one-shot may run before the rollout gives up
+# stale_days       = 60      # alert when a running image is this many days old; unset = off;
+#                            # per-container override: freshdock.stale-days label (0 excludes)
+# stale_reminder_days = 7    # repeat a stale alert at most this often per container
 # cleanup          = false   # remove the replaced image after a healthy update;
 #                            # per-container override: freshdock.cleanup label
 # prune_dangling   = false   # daemon-wide dangling-image prune after each success
@@ -50,9 +56,9 @@
 
 # ── Notification targets ─────────────────────────────────────────────────────
 # One table per target, selected by `type`. `triggers` is an optional subset of
-# ["available", "succeeded", "failed"]; omit it to receive all three.
+# ["available", "succeeded", "failed", "stale"]; omit it to receive all four.
 # Secrets can stay out of the file: FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN (telegram),
-# FRESHDOCK_NOTIFY_<NAME>_PASSWORD (smtp).
+# FRESHDOCK_NOTIFY_<NAME>_PASSWORD (smtp), FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN (gotify).
 
 # [notifications.ops-webhook]
 # type = "webhook"
@@ -78,3 +84,28 @@
 # from     = "freshdock@example.com"
 # to       = ["admin@example.com"]
 # tls      = "starttls"                 # starttls (default) | implicit (465) | none
+
+# [notifications.gotify]
+# type      = "gotify"
+# url       = "https://push.example.com"  # base URL, subpath allowed
+# app_token = "AbCdEf.123"              # or FRESHDOCK_NOTIFY_GOTIFY_APP_TOKEN
+# priority  = 5                         # optional; omitted uses the app default
+
+# [notifications.slack]
+# type        = "slack"
+# webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+# triggers    = ["failed"]
+
+# -- Portainer mode (optional; git stacks on CE, more on Business Edition) -----
+# Apply updates through Portainer webhooks so freshdock needs only read-only
+# Docker access. Set url, api_key and endpoint_id together, or none.
+# Env alternatives: FRESHDOCK_PORTAINER_URL, FRESHDOCK_PORTAINER_API_KEY,
+# FRESHDOCK_PORTAINER_ENDPOINT_ID, FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT.
+# Note: a stack webhook redeploys the whole stack. Docker runtime only.
+# See docs/portainer.md.
+
+# [portainer]
+# url            = "http://portainer:9000"   # http or https
+# api_key        = "ptr_xxx"                 # a user with read-only access
+# endpoint_id    = 1                         # Portainer environment id of this host
+# deploy_timeout = 600                       # seconds to wait for one redeploy
