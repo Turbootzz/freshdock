@@ -286,6 +286,11 @@ pub fn explicitly_opts_out(labels: &HashMap<String, String>) -> bool {
         || value("freshdock.mode") == "off"
 }
 
+/// Any pre-update hook label, enabled or not; Portainer mode treats one as a veto.
+pub fn has_pre_update_hook(labels: &HashMap<String, String>) -> bool {
+    labels.contains_key("freshdock.lifecycle.pre-update") || labels.contains_key(WT_PRE_UPDATE)
+}
+
 /// Notes about `com.centurylinklabs.watchtower.*` labels freshdock ignores
 /// (unsupported features) or overrides (a `freshdock.*` counterpart with a
 /// different effect). Best-effort and pure — invalid values are reported by

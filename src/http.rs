@@ -40,10 +40,17 @@ pub fn client() -> Result<reqwest::Client, HttpError> {
     build(reqwest::Client::builder())
 }
 
+/// Connect budget for the redirect-free client, so an unreachable host fails fast.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The same client, but one that never follows a redirect, for a backend that
 /// sends a secret in a custom header.
 pub fn client_without_redirects() -> Result<reqwest::Client, HttpError> {
-    build(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))
+    build(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT),
+    )
 }
 
 /// Apply the shared settings to `builder` and build it.

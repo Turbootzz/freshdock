@@ -71,6 +71,8 @@ pub struct Config {
     pub notifications: HashMap<String, NotificationTarget>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default)]
+    pub portainer: Option<PortainerSettings>,
 }
 
 /// The `[settings]` table: fleet-wide defaults a container can override with a
@@ -300,6 +302,144 @@ where
     }
 }
 
+/// The `[portainer]` table (issue #114), validated by [`resolve_portainer`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortainerSettings {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<Secret>,
+    #[serde(default)]
+    pub endpoint_id: Option<u32>,
+    #[serde(default)]
+    pub deploy_timeout: Option<u64>,
+}
+
+/// A validated Portainer redeploy backend.
+#[derive(Debug, Clone)]
+pub struct PortainerConfig {
+    pub url: Url,
+    pub api_key: Secret,
+    pub endpoint_id: u32,
+    pub deploy_timeout: Duration,
+}
+
+/// How long a Portainer redeploy may take before freshdock stops waiting.
+pub const DEFAULT_PORTAINER_DEPLOY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A `[portainer]` validation failure. Never carries a configured value.
+fn portainer_error(message: &str) -> ConfigError {
+    ConfigError::Portainer(message.to_owned())
+}
+
+/// Overlay `FRESHDOCK_PORTAINER_*` per field and validate; unlike `[settings]`, a bad value is fatal.
+fn resolve_portainer<I>(
+    file: Option<PortainerSettings>,
+    env_vars: I,
+) -> Result<Option<PortainerConfig>, ConfigError>
+where
+    I: Iterator<Item = (String, String)>,
+{
+    let mut s = file.unwrap_or_default();
+    let mut timeout_source = "[portainer] deploy_timeout";
+    for (key, value) in env_vars {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "FRESHDOCK_PORTAINER_URL" => s.url = Some(value.to_owned()),
+            "FRESHDOCK_PORTAINER_API_KEY" => s.api_key = Some(Secret::new(value)),
+            "FRESHDOCK_PORTAINER_ENDPOINT_ID" => {
+                s.endpoint_id = Some(value.parse().map_err(|_| {
+                    portainer_error("FRESHDOCK_PORTAINER_ENDPOINT_ID must be a whole number")
+                })?);
+            }
+            "FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT" => match value.parse::<u64>() {
+                Ok(secs) => {
+                    s.deploy_timeout = Some(secs);
+                    timeout_source = "FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT";
+                }
+                Err(_) => warn!(
+                    value = %value,
+                    "ignoring invalid FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT (expected a whole number of seconds); the file value applies"
+                ),
+            },
+            _ => {}
+        }
+    }
+    let url = s.url.filter(|u| !u.trim().is_empty());
+    let api_key = s.api_key.filter(|k| !k.expose().trim().is_empty());
+    let (url, api_key, endpoint_id) = match (url, api_key, s.endpoint_id) {
+        (None, None, None) => {
+            if s.deploy_timeout.is_some() {
+                warn!(
+                    "[portainer] deploy_timeout is set without url, api_key and endpoint_id; Portainer mode is off"
+                );
+            }
+            return Ok(None);
+        }
+        (Some(url), Some(api_key), Some(endpoint_id)) => (url, api_key, endpoint_id),
+        (url, api_key, endpoint_id) => {
+            let missing: Vec<&str> = [
+                url.is_none().then_some("url"),
+                api_key.is_none().then_some("api_key"),
+                endpoint_id.is_none().then_some("endpoint_id"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            return Err(ConfigError::Portainer(format!(
+                "partly configured, missing {} (set them in [portainer] or as FRESHDOCK_PORTAINER_*)",
+                missing.join(", ")
+            )));
+        }
+    };
+    if endpoint_id == 0 {
+        return Err(portainer_error("endpoint_id must be at least 1"));
+    }
+    if reqwest::header::HeaderValue::from_str(api_key.expose()).is_err() {
+        return Err(portainer_error(
+            "api_key contains characters that cannot be sent in an HTTP header",
+        ));
+    }
+    let deploy_timeout = match s.deploy_timeout {
+        None => DEFAULT_PORTAINER_DEPLOY_TIMEOUT,
+        Some(0) => {
+            warn!("ignoring {timeout_source} = 0; using the default of 600 seconds");
+            DEFAULT_PORTAINER_DEPLOY_TIMEOUT
+        }
+        Some(secs) => Duration::from_secs(secs),
+    };
+    Ok(Some(PortainerConfig {
+        url: parse_portainer_url(&url)?,
+        api_key,
+        endpoint_id,
+        deploy_timeout,
+    }))
+}
+
+/// Validate the Portainer base URL without ever echoing it.
+fn parse_portainer_url(raw: &str) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw.trim()).map_err(|_| portainer_error("url is not a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(portainer_error("url must start with http:// or https://"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(portainer_error("url has no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(portainer_error(
+            "url must not contain credentials; set api_key instead",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(portainer_error("url must not contain a query or fragment"));
+    }
+    Ok(url)
+}
+
 /// One `[notifications.<name>]` table. The `type` field selects the backend; an
 /// unknown value is a clean parse error. `triggers` filters which lifecycle
 /// events reach this target — omitted means all of them.
@@ -470,6 +610,8 @@ pub struct LoadedConfig {
     pub credentials: Arc<CredentialStore>,
     pub notifications: NotificationConfig,
     pub settings: ResolvedSettings,
+    /// Set when the opt-in Portainer redeploy backend is configured (#114).
+    pub portainer: Option<PortainerConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -486,10 +628,12 @@ pub enum ConfigError {
         line: Option<usize>,
         message: String,
     },
+    #[error("invalid Portainer config: {0}")]
+    Portainer(String),
 }
 
 /// Env names freshdock reads on their own (no `<NAME>` component).
-const PLAIN_ENV_NAMES: [&str; 14] = [
+const PLAIN_ENV_NAMES: [&str; 18] = [
     "CONFIG",
     "INTERVAL",
     "TICK",
@@ -504,6 +648,10 @@ const PLAIN_ENV_NAMES: [&str; 14] = [
     "STALE_DAYS",
     "STALE_REMINDER_DAYS",
     "LIVE_REQUIRED",
+    "PORTAINER_URL",
+    "PORTAINER_API_KEY",
+    "PORTAINER_ENDPOINT_ID",
+    "PORTAINER_DEPLOY_TIMEOUT",
 ];
 
 /// Tails of `FRESHDOCK_REGISTRY_<NAME>_*`.
@@ -670,12 +818,14 @@ impl Config {
         let notifications =
             build_notifications(std::mem::take(&mut config.notifications), std::env::vars());
         let settings = resolve_settings(std::mem::take(&mut config.settings), std::env::vars());
+        let portainer = resolve_portainer(config.portainer.take(), std::env::vars())?;
         let credentials = Arc::new(build_store(config, std::env::vars()));
         log_credentials_loaded(&credentials);
         Ok(LoadedConfig {
             credentials,
             notifications,
             settings,
+            portainer,
         })
     }
 
@@ -721,6 +871,11 @@ FRESHDOCK_COMPOSE_AWARE              true/false/1/0 (roll a compose project out 
 FRESHDOCK_ONE_SHOT_TIMEOUT           seconds a compose one-shot may run before a rollout gives up (default 600)\n  \
 FRESHDOCK_STALE_DAYS                 alert when a running image is this many days old (unset or 0: off)\n  \
 FRESHDOCK_STALE_REMINDER_DAYS        days between stale alerts for one container (default 7)\n\
+Optional Portainer redeploy backend (set all of URL, API_KEY and ENDPOINT_ID, or none):\n  \
+FRESHDOCK_PORTAINER_URL              e.g. http://portainer:9000\n  \
+FRESHDOCK_PORTAINER_API_KEY          API key of a Portainer user with read-only access\n  \
+FRESHDOCK_PORTAINER_ENDPOINT_ID      Portainer environment id of this Docker host\n  \
+FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT   seconds to wait for a redeploy (default 600)\n\
 Run flags have env forms too, the flag winning: FRESHDOCK_INTERVAL, FRESHDOCK_TICK, FRESHDOCK_STOP_TIMEOUT \
 (see `freshdock run --help`).\nNO_COLOR (any non-empty value) disables colored output.\nFRESHDOCK_CONFIG \
 sets the config file path.";
@@ -2994,5 +3149,268 @@ mod tests {
         assert_eq!(resolved.default_mode, Some(Mode::Live));
         assert!(resolved.cleanup);
         assert!(resolved.prune_dangling);
+    }
+
+    const PORTAINER_TABLE: &str = r#"
+        [portainer]
+        url = "http://portainer:9000"
+        api_key = "ptr_file_key"
+        endpoint_id = 3
+    "#;
+
+    /// Resolve the `[portainer]` table of `toml` with `pairs` as the environment.
+    fn portainer(
+        toml: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<Option<PortainerConfig>, ConfigError> {
+        resolve_portainer(Config::from_toml(toml).unwrap().portainer, env(pairs))
+    }
+
+    /// No url, api_key or endpoint_id keeps the local backend, even with a timeout set.
+    #[test]
+    fn portainer_absent_resolves_to_none() {
+        assert!(portainer("", &[]).unwrap().is_none());
+        assert!(portainer("[portainer]\n", &[]).unwrap().is_none());
+        assert!(
+            portainer("[portainer]\ndeploy_timeout = 30\n", &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A complete file table resolves with the default deploy timeout.
+    #[test]
+    fn portainer_table_parses_and_resolves() {
+        let p = portainer(PORTAINER_TABLE, &[]).unwrap().unwrap();
+        assert_eq!(p.url.as_str(), "http://portainer:9000/");
+        assert_eq!(p.api_key.expose(), "ptr_file_key");
+        assert_eq!(p.endpoint_id, 3);
+        assert_eq!(p.deploy_timeout, DEFAULT_PORTAINER_DEPLOY_TIMEOUT);
+    }
+
+    /// Env can configure the backend with no file table, path prefix included.
+    #[test]
+    fn portainer_env_alone_configures_the_backend() {
+        let p = portainer(
+            "",
+            &[
+                ("FRESHDOCK_PORTAINER_URL", "https://example.test/portainer/"),
+                ("FRESHDOCK_PORTAINER_API_KEY", "ptr_env_key"),
+                ("FRESHDOCK_PORTAINER_ENDPOINT_ID", "2"),
+                ("FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT", "90"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.url.as_str(), "https://example.test/portainer/");
+        assert_eq!(p.api_key.expose(), "ptr_env_key");
+        assert_eq!(p.endpoint_id, 2);
+        assert_eq!(p.deploy_timeout, Duration::from_secs(90));
+    }
+
+    /// Env wins per field, like the registry overlay.
+    #[test]
+    fn portainer_env_overrides_the_file_per_field() {
+        let p = portainer(
+            PORTAINER_TABLE,
+            &[("FRESHDOCK_PORTAINER_API_KEY", "ptr_env")],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.api_key.expose(), "ptr_env");
+        assert_eq!(
+            p.endpoint_id, 3,
+            "the file keeps the fields env leaves alone"
+        );
+    }
+
+    /// A partial config fails naming the missing keys and never the values.
+    #[test]
+    fn portainer_partial_config_is_an_error_naming_the_missing_keys() {
+        let err = portainer(
+            "",
+            &[
+                ("FRESHDOCK_PORTAINER_URL", "http://portainer:9000"),
+                ("FRESHDOCK_PORTAINER_API_KEY", "ptr_secret_value"),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing endpoint_id"), "{err}");
+        assert!(!err.contains("ptr_secret_value"), "{err}");
+        assert!(!err.contains("portainer:9000"), "{err}");
+
+        let err = portainer("", &[("FRESHDOCK_PORTAINER_ENDPOINT_ID", "1")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing url, api_key"), "{err}");
+    }
+
+    /// Only http and https base URLs are accepted, and the value is never echoed.
+    #[test]
+    fn portainer_url_must_be_http_or_https() {
+        for bad in [
+            "ftp://portainer:21",
+            "portainer:9000",
+            "not a url",
+            "http://",
+        ] {
+            let toml = format!("[portainer]\nurl = \"{bad}\"\napi_key = \"k\"\nendpoint_id = 1\n");
+            let err = portainer(&toml, &[]).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid Portainer config: url"),
+                "{bad}: {err}"
+            );
+            assert!(!err.contains(bad), "the value must not be echoed: {err}");
+        }
+    }
+
+    /// Credentials, a query or a fragment in the URL are rejected without echoing them.
+    #[test]
+    fn portainer_url_with_userinfo_is_rejected_without_echoing_it() {
+        let err = portainer(
+            "",
+            &[
+                (
+                    "FRESHDOCK_PORTAINER_URL",
+                    "https://admin:hunter2@portainer:9443",
+                ),
+                ("FRESHDOCK_PORTAINER_API_KEY", "k"),
+                ("FRESHDOCK_PORTAINER_ENDPOINT_ID", "1"),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("credentials"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+
+        let err = portainer(
+            "[portainer]\nurl = \"http://p:9000/?token=abc\"\napi_key = \"k\"\nendpoint_id = 1\n",
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("query"), "{err}");
+        assert!(!err.contains("abc"), "{err}");
+    }
+
+    /// A non-numeric or zero endpoint id is a hard error.
+    #[test]
+    fn portainer_endpoint_id_env_must_be_numeric() {
+        let err = portainer(
+            PORTAINER_TABLE,
+            &[("FRESHDOCK_PORTAINER_ENDPOINT_ID", "local")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ENDPOINT_ID"), "{err}");
+
+        let err = portainer(PORTAINER_TABLE, &[("FRESHDOCK_PORTAINER_ENDPOINT_ID", "0")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least 1"), "{err}");
+    }
+
+    /// An empty key counts as missing; a key that is not a valid header value is rejected.
+    #[test]
+    fn portainer_empty_api_key_is_rejected() {
+        let err = portainer(
+            "[portainer]\nurl = \"http://p:9000\"\napi_key = \"\"\nendpoint_id = 1\n",
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing api_key"), "{err}");
+
+        let err = portainer(
+            PORTAINER_TABLE,
+            &[("FRESHDOCK_PORTAINER_API_KEY", "bad\u{7f}key")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("HTTP header"), "{err}");
+        assert!(!err.contains("bad"), "{err}");
+    }
+
+    /// A bad or zero deploy timeout warns and keeps the default.
+    #[test]
+    fn portainer_invalid_deploy_timeout_falls_back_to_the_default() {
+        let p = portainer(
+            PORTAINER_TABLE,
+            &[("FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT", "soon")],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.deploy_timeout, DEFAULT_PORTAINER_DEPLOY_TIMEOUT);
+        let toml = format!("{PORTAINER_TABLE}deploy_timeout = 0\n");
+        let p = portainer(&toml, &[]).unwrap().unwrap();
+        assert_eq!(p.deploy_timeout, DEFAULT_PORTAINER_DEPLOY_TIMEOUT);
+    }
+
+    /// A typo in the table is a parse error, like every other table.
+    #[test]
+    fn portainer_unknown_key_is_rejected() {
+        let err = Config::from_toml("[portainer]\napikey = \"k\"\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field `apikey`"), "{err}");
+    }
+
+    /// A zero timeout warning names where the zero came from.
+    #[test]
+    fn portainer_zero_deploy_timeout_warning_names_its_source() {
+        let (logs, _guard) = crate::testlog::capture();
+        portainer(
+            PORTAINER_TABLE,
+            &[("FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT", "0")],
+        )
+        .unwrap();
+        assert!(
+            logs.text()
+                .contains("ignoring FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT = 0"),
+            "{}",
+            logs.text()
+        );
+        let toml = format!("{PORTAINER_TABLE}deploy_timeout = 0\n");
+        portainer(&toml, &[]).unwrap();
+        assert!(
+            logs.text()
+                .contains("ignoring [portainer] deploy_timeout = 0"),
+            "{}",
+            logs.text()
+        );
+    }
+
+    /// An invalid env timeout keeps the file value, as the docs say.
+    #[test]
+    fn portainer_invalid_env_deploy_timeout_keeps_the_file_value() {
+        let toml = format!("{PORTAINER_TABLE}deploy_timeout = 90\n");
+        let p = portainer(&toml, &[("FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT", "soon")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.deploy_timeout, Duration::from_secs(90));
+    }
+
+    /// The resolved config's Debug output never prints the API key.
+    #[test]
+    fn portainer_config_debug_redacts_the_api_key() {
+        let p = portainer(PORTAINER_TABLE, &[]).unwrap().unwrap();
+        let debug = format!("{p:?}");
+        assert!(!debug.contains("ptr_file_key"), "{debug}");
+        assert!(debug.contains("REDACTED"), "{debug}");
+    }
+
+    /// The four Portainer env names are known, so they are not reported as typos.
+    #[test]
+    fn portainer_env_vars_are_recognised() {
+        let names = env_names(&[
+            "FRESHDOCK_PORTAINER_URL",
+            "FRESHDOCK_PORTAINER_API_KEY",
+            "FRESHDOCK_PORTAINER_ENDPOINT_ID",
+            "FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT",
+        ]);
+        assert!(unrecognised_env_names(names).is_empty());
+        assert_eq!(
+            unrecognised_env_names(env_names(&["FRESHDOCK_PORTAINER_TOKEN"])),
+            ["FRESHDOCK_PORTAINER_TOKEN"]
+        );
     }
 }
