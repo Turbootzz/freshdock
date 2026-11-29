@@ -309,8 +309,8 @@ Per-type keys:
 | `webhook` | `url` (secret) | Generic JSON POST. |
 | `discord` | `webhook_url` (secret) | Posts a coloured embed. |
 | `telegram` | `bot_token` (secret), `chat_id` | Plain-text message via the Bot API. |
-| `gotify` | `url` (secret), `app_token` (secret), `priority`? | `url` is the server base URL (subpath allowed). `priority` is 0 to 255; omitted uses the application's default. The token is sent in the `X-Gotify-Key` header. |
-| `slack` | `webhook_url` (secret) | Incoming webhook only; bot tokens are not supported. |
+| `gotify` | `url` (secret), `app_token` (secret), `priority`? | `url` is the server base URL (subpath allowed). `priority` is 0 to 255; omitted uses the application's default. The token is sent in the `X-Gotify-Key` header; redirects are not followed. |
+| `slack` | `webhook_url` (secret) | An incoming webhook URL, or a `slack://` form as in the env URL. Bot tokens are not supported. |
 | `smtp` | `host`, `port`?, `username`?, `password`? (secret), `from`, `to` (list), `tls` (=`"starttls"`) | `tls` is `"starttls"` \| `"implicit"` \| `"none"` (plaintext, dev only, logged as a warning). An omitted `port` defaults from the mode: 587 (starttls), 465 (implicit), 25 (none); set it explicitly for a relay on another port (e.g. mailpit on 1025). The legacy `starttls = true\|false` maps to starttls/implicit; keeping both keys is fine when they agree, a contradictory pair is an error. `username`+`password` must be set together or both omitted (anonymous relay). |
 
 All targets also accept `triggers = ["available", "succeeded", "failed"]` (subset

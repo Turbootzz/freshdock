@@ -169,8 +169,9 @@ app_token = "AbCdEf.123"         # or FRESHDOCK_NOTIFY_GOTIFY_APP_TOKEN
 priority  = 5
 ```
 
-Give `url` the final scheme and host. A redirect (for example http to https)
-would carry the token header along to wherever it points.
+Give `url` the final scheme and host: redirects are not followed, since they
+would carry the token header along, so a 3xx fails the send. A plain-http `url`
+logs a warning at startup.
 
 One target has one priority. To make failures louder than the rest, declare two
 targets with different `triggers`:
@@ -193,8 +194,10 @@ triggers  = ["failed"]
 
 ### Slack
 
-A message to a Slack incoming webhook: the title in bold above the body. Bot
-tokens (`xoxb-...`) are not supported.
+A message to a Slack incoming webhook: the title in bold above the body.
+`webhook_url` also accepts the `slack://` forms listed
+[below](#declaring-targets-from-the-environment). Bot tokens (`xoxb-...`) are not
+supported.
 
 ```toml
 [notifications.slack]
@@ -219,7 +222,7 @@ backend:
 
 | Scheme | Example | Becomes |
 |---|---|---|
-| `https` / `http` | `https://example.com/hooks/freshdock` | a generic **webhook** (a `hooks.slack.com` URL becomes **Slack**) |
+| `https` / `http` | `https://example.com/hooks/freshdock` | a generic **webhook** (a `hooks.slack.com/services/` URL becomes **Slack**; Workflow Builder URLs stay generic) |
 | `discord` | `discord://TOKEN@WEBHOOK_ID` | a **Discord** webhook |
 | `telegram` | `telegram://BOT_TOKEN@telegram?chats=CHAT_ID` | a **Telegram** message |
 | `smtp` | `smtp://user:pass@host:587/?from=ops@x.com&to=a@x.com,b@y.com&tls=starttls` | an **SMTP** email |
@@ -250,6 +253,9 @@ Notes:
   add `?disabletls=yes` for plain http. `?priority=N` sets the priority. Other
   shoutrrr keys such as `title` are ignored. An invalid `priority` or `disabletls`
   value skips the target.
+- To keep the Gotify token out of the URL, end the URL with `/` and set
+  `FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN`: `gotify://host/gotify/` then means base
+  `https://host/gotify` with no token in the URL.
 - Slack accepts both shoutrrr forms: `slack://hook:TA-TB-TC@webhook` and the
   legacy `slack://[botname@]TA/TB/TC` from Watchtower's docs. Both become
   `https://hooks.slack.com/services/TA/TB/TC`. A bot token URL

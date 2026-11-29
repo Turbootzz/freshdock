@@ -1,8 +1,10 @@
 //! Gotify backend: `POST <base>/message` with the application token in the
-//! `X-Gotify-Key` header, so the token never sits in a URL.
+//! `X-Gotify-Key` header, so the token never sits in a URL. Redirects are not
+//! followed, since reqwest would carry that header to the new location.
 
 use reqwest::header::HeaderValue;
 use serde::Serialize;
+use tracing::warn;
 use url::Url;
 
 use super::{Notifier, NotifyError, RenderedMessage};
@@ -43,14 +45,13 @@ fn endpoint(base_url: &str) -> Result<String, String> {
 }
 
 impl GotifyNotifier {
-    /// Build a notifier; a bad base URL or app token is a config error that
-    /// names the target but never echoes the token.
+    /// Build a notifier with its own non-redirecting client; a bad base URL or
+    /// app token is a config error that names the target but never echoes the token.
     pub fn new(
         name: impl Into<String>,
         base_url: &str,
         app_token: &Secret,
         priority: Option<u8>,
-        client: reqwest::Client,
     ) -> Result<Self, NotifyError> {
         let name = name.into();
         let config_error = |reason: String| NotifyError::Config {
@@ -59,11 +60,22 @@ impl GotifyNotifier {
         };
         let endpoint = endpoint(base_url).map_err(config_error)?;
         if app_token.expose().is_empty() {
-            return Err(config_error("app_token is empty".to_string()));
+            return Err(config_error(
+                "app_token is empty (set it in the file or FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN)"
+                    .to_string(),
+            ));
         }
         let mut app_token = HeaderValue::from_str(app_token.expose())
             .map_err(|_| config_error("app_token is not a valid HTTP header value".to_string()))?;
         app_token.set_sensitive(true);
+        let client =
+            crate::http::client_without_redirects().map_err(|e| config_error(e.to_string()))?;
+        if endpoint.starts_with("http://") {
+            warn!(
+                target_name = %name,
+                "gotify target uses plain http; the app token and messages travel unencrypted"
+            );
+        }
         Ok(Self {
             name,
             endpoint,
@@ -173,13 +185,7 @@ mod tests {
 
     /// Build a notifier with `token` and return the error it must produce.
     fn new_err(token: &str) -> NotifyError {
-        match GotifyNotifier::new(
-            "push",
-            "https://h",
-            &Secret::new(token),
-            None,
-            crate::http::client().expect("http client"),
-        ) {
+        match GotifyNotifier::new("push", "https://h", &Secret::new(token), None) {
             Err(e) => e,
             Ok(_) => panic!("the token must be rejected"),
         }

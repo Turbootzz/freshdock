@@ -249,14 +249,8 @@ async fn a_bad_target_is_skipped_and_a_good_one_still_fires() {
 
 /// A Gotify notifier aimed at `base` with a fixed test token.
 fn gotify(base: &str, priority: Option<u8>) -> GotifyNotifier {
-    GotifyNotifier::new(
-        "push",
-        base,
-        &Secret::new("AppToken.123"),
-        priority,
-        freshdock::http::client().expect("http client"),
-    )
-    .expect("a valid gotify target")
+    GotifyNotifier::new("push", base, &Secret::new("AppToken.123"), priority)
+        .expect("a valid gotify target")
 }
 
 #[tokio::test]
@@ -336,6 +330,32 @@ async fn gotify_unauthorized_is_a_typed_status_error() {
 }
 
 #[tokio::test]
+async fn gotify_does_not_follow_a_redirect() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/message"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/elsewhere/message"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/elsewhere/message"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let err = gotify(&server.uri(), None)
+        .send(&succeeded().render())
+        .await
+        .expect_err("a redirect must not be followed");
+    assert!(
+        matches!(err, NotifyError::Status(s) if s.as_u16() == 307),
+        "expected NotifyError::Status(307), got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn slack_posts_mrkdwn_text() {
     let server = MockServer::start().await;
     let msg = succeeded().render();
@@ -384,7 +404,6 @@ async fn a_transport_error_never_leaks_the_gotify_token() {
         "http://proxyuser:PROXYSECRET@127.0.0.1:1",
         &Secret::new("SUPERSECRETAPPTOKEN"),
         None,
-        freshdock::http::client().expect("http client"),
     )
     .expect("a valid gotify target")
     .send(&succeeded().render())

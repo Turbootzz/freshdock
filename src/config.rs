@@ -28,7 +28,7 @@ use crate::rollout::DEFAULT_ONE_SHOT_TIMEOUT;
 /// `Display` impl, so `tracing`'s `%field` can't stringify it and `?field` goes
 /// through the redacting `Debug`. Call [`Secret::expose`] only at the point of
 /// building an auth header.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -280,6 +280,8 @@ pub enum NotificationTarget {
         triggers: Option<Vec<String>>,
     },
     Telegram {
+        /// May be left out when `FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN` supplies it.
+        #[serde(default)]
         bot_token: Secret,
         chat_id: String,
         #[serde(default)]
@@ -313,6 +315,8 @@ pub enum NotificationTarget {
     Gotify {
         /// Server base URL; a `Secret` because it may carry proxy credentials.
         url: Secret,
+        /// May be left out when `FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN` supplies it.
+        #[serde(default)]
         app_token: Secret,
         /// Omitted leaves the application's default priority in effect.
         #[serde(default)]
@@ -802,12 +806,21 @@ fn set_triggers(target: &mut NotificationTarget, triggers: Option<Vec<String>>) 
 /// file — the schemes Watchtower migrants know. `triggers` is left `None` for
 /// the caller to fill from `_TRIGGERS`. A bad URL / unknown scheme is an `Err`
 /// the caller logs and skips, never a hard failure (resilience parity with the
-/// other env overlays). `name` only labels diagnostics.
-fn parse_notify_url(name: &str, raw: &str) -> Result<NotificationTarget, String> {
+/// other env overlays). `name` only labels diagnostics. `app_token_in_env`
+/// says a `_APP_TOKEN` overlay exists, which lets a gotify URL omit its token.
+fn parse_notify_url(
+    name: &str,
+    raw: &str,
+    app_token_in_env: bool,
+) -> Result<NotificationTarget, String> {
     let url = Url::parse(raw).map_err(|e| format!("not a valid URL: {e}"))?;
     match url.scheme() {
         // A pasted Slack incoming webhook could never work as a generic one.
-        "http" | "https" if url.host_str() == Some("hooks.slack.com") => {
+        // Workflow Builder URLs on the same host take custom JSON, so stay generic.
+        "http" | "https"
+            if url.host_str() == Some("hooks.slack.com")
+                && url.path().starts_with("/services/") =>
+        {
             Ok(NotificationTarget::Slack {
                 webhook_url: Secret::new(raw.to_string()),
                 triggers: None,
@@ -925,8 +938,11 @@ fn parse_notify_url(name: &str, raw: &str) -> Result<NotificationTarget, String>
                 triggers: None,
             })
         }
-        "gotify" => parse_gotify_url(&url),
-        "slack" => parse_slack_url(&url),
+        "gotify" => parse_gotify_url(&url, app_token_in_env),
+        "slack" => Ok(NotificationTarget::Slack {
+            webhook_url: Secret::new(slack_hook_from_url(&url)?),
+            triggers: None,
+        }),
         other => Err(format!(
             "unknown scheme `{other}` (expected discord, telegram, smtp, gotify, slack, http, or https)"
         )),
@@ -942,8 +958,9 @@ fn parse_url_flag(raw: &str) -> Option<bool> {
     }
 }
 
-/// `gotify://HOST[:PORT][/PATH]/APP_TOKEN[?priority=N&disabletls=yes]`, shoutrrr's form.
-fn parse_gotify_url(url: &Url) -> Result<NotificationTarget, String> {
+/// `gotify://HOST[:PORT][/PATH]/APP_TOKEN[?priority=N&disabletls=yes]`, shoutrrr's
+/// form. With a `_APP_TOKEN` overlay, a trailing slash means the URL holds no token.
+fn parse_gotify_url(url: &Url, app_token_in_env: bool) -> Result<NotificationTarget, String> {
     const SHAPE: &str = "expected gotify://HOST[:PORT][/PATH]/APP_TOKEN";
     let host = url.host_str().filter(|h| !h.is_empty()).ok_or(SHAPE)?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -955,7 +972,11 @@ fn parse_gotify_url(url: &Url) -> Result<NotificationTarget, String> {
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
-    let token = segments.pop().ok_or(SHAPE)?;
+    let token = if app_token_in_env && (url.path().is_empty() || url.path().ends_with('/')) {
+        ""
+    } else {
+        segments.pop().ok_or(SHAPE)?
+    };
 
     let mut priority = None;
     let mut disable_tls = false;
@@ -992,9 +1013,22 @@ fn parse_gotify_url(url: &Url) -> Result<NotificationTarget, String> {
     })
 }
 
+/// Resolve a Slack `webhook_url` to the URL to post to: a `slack://` form goes
+/// through the env-URL parser, an http(s) URL is used as is.
+pub(crate) fn slack_webhook_url(raw: &str) -> Result<String, String> {
+    let url = Url::parse(raw).map_err(|e| format!("webhook_url is not a valid URL: {e}"))?;
+    match url.scheme() {
+        "slack" => slack_hook_from_url(&url),
+        "http" | "https" => Ok(raw.to_string()),
+        other => Err(format!(
+            "webhook_url scheme `{other}` is not https or slack"
+        )),
+    }
+}
+
 /// `slack://hook:A-B-C@webhook` or the legacy `slack://[botname@]A/B/C`, both
 /// resolved to the incoming webhook URL.
-fn parse_slack_url(url: &Url) -> Result<NotificationTarget, String> {
+fn slack_hook_from_url(url: &Url) -> Result<String, String> {
     if url.username().to_ascii_lowercase().starts_with("xox") {
         return Err("slack bot tokens are not supported; use an incoming webhook".to_string());
     }
@@ -1019,13 +1053,10 @@ fn parse_slack_url(url: &Url) -> Result<NotificationTarget, String> {
     if parts.len() != 3 || parts.iter().any(String::is_empty) {
         return Err("expected slack://hook:TOKEN@webhook or slack://A/B/C".to_string());
     }
-    Ok(NotificationTarget::Slack {
-        webhook_url: Secret::new(format!(
-            "https://hooks.slack.com/services/{}",
-            parts.join("/")
-        )),
-        triggers: None,
-    })
+    Ok(format!(
+        "https://hooks.slack.com/services/{}",
+        parts.join("/")
+    ))
 }
 
 /// Declare notification targets from `FRESHDOCK_NOTIFY_<NAME>_URL` (a
@@ -1033,15 +1064,17 @@ fn parse_slack_url(url: &Url) -> Result<NotificationTarget, String> {
 /// (issue #54). Unlike the secret overlay below, env here can *create* a target
 /// — the last gap to a file-free deployment. Additive: a name already declared
 /// in the file wins, so a richer file target is never clobbered by an env URL.
+/// Returns the env names it declared.
 fn declare_env_targets(
     targets: &mut HashMap<String, NotificationTarget>,
     env: &[(String, String)],
-) {
+) -> HashSet<String> {
     // File-declared names in env-var form, so a collision check is O(1).
     let file_names: HashSet<String> = targets.keys().map(|k| notify_env_name(k)).collect();
 
     // Gather the URL + triggers per `<NAME>` first (two vars, one target).
     let mut decls: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut app_tokens: HashSet<&str> = HashSet::new();
     for (key, value) in env {
         let Some(rest) = key.strip_prefix("FRESHDOCK_NOTIFY_") else {
             continue;
@@ -1050,8 +1083,12 @@ fn declare_env_targets(
             decls.entry(name.to_string()).or_default().0 = Some(value.clone());
         } else if let Some(name) = named_suffix(rest, "_TRIGGERS") {
             decls.entry(name.to_string()).or_default().1 = Some(value.clone());
+        } else if let Some(name) = named_suffix(rest, "_APP_TOKEN") {
+            app_tokens.insert(name);
         }
     }
+
+    let mut declared = HashSet::new();
 
     for (env_name, (url, triggers)) in decls {
         let Some(url) = url else {
@@ -1072,13 +1109,14 @@ fn declare_env_targets(
             );
             continue;
         }
-        match parse_notify_url(&env_name, &url) {
+        match parse_notify_url(&env_name, &url, app_tokens.contains(env_name.as_str())) {
             Ok(mut target) => {
                 set_triggers(&mut target, triggers.as_deref().and_then(split_triggers));
                 // Key by the lower-cased env name; it surfaces only in logs and
                 // as the dispatcher's target name, and feeds the secret overlay
                 // below via `notify_env_name`.
                 targets.insert(env_name.to_ascii_lowercase(), target);
+                declared.insert(env_name);
             }
             Err(reason) => warn!(
                 target = %env_name,
@@ -1087,6 +1125,7 @@ fn declare_env_targets(
             ),
         }
     }
+    declared
 }
 
 /// Assemble notification targets from the file plus the `FRESHDOCK_NOTIFY_*`
@@ -1105,7 +1144,7 @@ where
     let env: Vec<(String, String)> = env_vars.collect();
 
     // Pass 1 — declare targets the file didn't (env can *create* one here).
-    declare_env_targets(&mut targets, &env);
+    let env_declared = declare_env_targets(&mut targets, &env);
 
     // Pass 2 — overlay a secret onto an already-declared target (file or env),
     // so a Telegram token or SMTP password can stay out of any URL/file.
@@ -1142,6 +1181,14 @@ where
         } else if let Some(name) = named_suffix(rest, "_APP_TOKEN") {
             match index.get(name).and_then(|k| targets.get_mut(k)) {
                 Some(NotificationTarget::Gotify { app_token, .. }) => {
+                    if env_declared.contains(name) && !app_token.expose().is_empty() {
+                        warn!(
+                            target = %name,
+                            "FRESHDOCK_NOTIFY_*_APP_TOKEN replaces the token in \
+                             FRESHDOCK_NOTIFY_*_URL; end the URL with / if its last segment \
+                             is part of the server path"
+                        );
+                    }
                     *app_token = Secret::new(value.clone());
                 }
                 _ => warn!(
@@ -2043,6 +2090,7 @@ mod tests {
         let err = parse_notify_url(
             "mail",
             "smtp://h/?from=a@e.com&to=b@e.com&tls=none&starttls=false",
+            false,
         )
         .unwrap_err();
         assert!(err.contains("tls = \"none\""), "{err}");
@@ -2056,6 +2104,7 @@ mod tests {
         let target = parse_notify_url(
             "mail",
             "smtp://h/?from=a@e.com&to=b@e.com&tls=starttls&starttls=true",
+            false,
         )
         .expect("an agreeing pair resolves");
         match target {
@@ -2069,8 +2118,8 @@ mod tests {
 
     #[test]
     fn env_url_rejects_an_unknown_tls_mode() {
-        let err =
-            parse_notify_url("mail", "smtp://h/?from=a@e.com&to=b@e.com&tls=ssl").unwrap_err();
+        let err = parse_notify_url("mail", "smtp://h/?from=a@e.com&to=b@e.com&tls=ssl", false)
+            .unwrap_err();
         assert!(err.contains("ssl"), "the bad value is named: {err}");
     }
 
@@ -2161,7 +2210,7 @@ mod tests {
 
     /// Parse a gotify URL into its (base url, app token, priority).
     fn gotify(raw: &str) -> (String, String, Option<u8>) {
-        match parse_notify_url("push", raw) {
+        match parse_notify_url("push", raw, false) {
             Ok(NotificationTarget::Gotify {
                 url,
                 app_token,
@@ -2178,7 +2227,7 @@ mod tests {
 
     /// Parse a slack URL into its incoming webhook URL.
     fn slack(raw: &str) -> String {
-        match parse_notify_url("team", raw) {
+        match parse_notify_url("team", raw, false) {
             Ok(NotificationTarget::Slack { webhook_url, .. }) => webhook_url.expose().to_owned(),
             other => panic!("expected slack from {raw}, got {other:?}"),
         }
@@ -2231,7 +2280,7 @@ mod tests {
         }
         assert_eq!(gotify("gotify://h/TOKEN?DisableTLS=yes").0, "http://h");
         assert_eq!(gotify("gotify://h/TOKEN?disabletls=no").0, "https://h");
-        assert!(parse_notify_url("push", "gotify://h/TOKEN?disabletls=maybe").is_err());
+        assert!(parse_notify_url("push", "gotify://h/TOKEN?disabletls=maybe", false).is_err());
     }
 
     #[test]
@@ -2243,8 +2292,8 @@ mod tests {
     #[test]
     fn env_url_gotify_rejects_a_bad_priority() {
         for bad in ["abc", "300", "-1"] {
-            let err =
-                parse_notify_url("push", &format!("gotify://h/TOKEN?priority={bad}")).unwrap_err();
+            let err = parse_notify_url("push", &format!("gotify://h/TOKEN?priority={bad}"), false)
+                .unwrap_err();
             assert!(err.contains("priority"), "{bad}: {err}");
         }
     }
@@ -2252,14 +2301,14 @@ mod tests {
     #[test]
     fn env_url_gotify_rejects_a_missing_token() {
         for raw in ["gotify://h", "gotify://h/", "gotify://h:8080//"] {
-            assert!(parse_notify_url("push", raw).is_err(), "{raw}");
+            assert!(parse_notify_url("push", raw, false).is_err(), "{raw}");
         }
     }
 
     #[test]
     fn env_url_gotify_rejects_userinfo() {
         for raw in ["gotify://TOKEN@h", "gotify://user:pass@h/TOKEN"] {
-            assert!(parse_notify_url("push", raw).is_err(), "{raw}");
+            assert!(parse_notify_url("push", raw, false).is_err(), "{raw}");
         }
     }
 
@@ -2360,6 +2409,7 @@ mod tests {
         let err = parse_notify_url(
             "team",
             "slack://xoxb:123456789012-1234567890123-abcdef@C001CH4NN3L",
+            false,
         )
         .unwrap_err();
         assert!(err.contains("bot tokens are not supported"), "{err}");
@@ -2376,7 +2426,7 @@ mod tests {
             "slack://TFAKE/BFAKE",
             "slack://TFAKE/BFAKE/C/D",
         ] {
-            assert!(parse_notify_url("team", raw).is_err(), "{raw}");
+            assert!(parse_notify_url("team", raw, false).is_err(), "{raw}");
         }
     }
 
@@ -2393,7 +2443,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_notify_url("ops", raw),
+                    parse_notify_url("ops", raw, false),
                     Ok(NotificationTarget::Webhook { .. })
                 ),
                 "{raw}"
@@ -2410,6 +2460,155 @@ mod tests {
             assert_eq!(parse_url_flag(raw), Some(false), "{raw}");
         }
         assert_eq!(parse_url_flag("maybe"), None);
+    }
+
+    #[test]
+    fn env_url_slack_workflow_urls_stay_generic_webhooks() {
+        for raw in [
+            "https://hooks.slack.com/triggers/T0/123/abc",
+            "https://hooks.slack.com/workflows/T0/A0/123/abc",
+        ] {
+            assert!(
+                matches!(
+                    parse_notify_url("ops", raw, false),
+                    Ok(NotificationTarget::Webhook { .. })
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn slack_webhook_url_resolves_slack_forms_and_rejects_other_schemes() {
+        assert_eq!(
+            slack_webhook_url("slack://hook:TA-TB-TC@webhook").unwrap(),
+            "https://hooks.slack.com/services/TA/TB/TC"
+        );
+        assert_eq!(slack_webhook_url(SLACK_HOOK).unwrap(), SLACK_HOOK);
+        for raw in [
+            "ftp://hooks.slack.com/services/TA/TB/TC",
+            "discord://tok@id",
+            "slack://hook:TA-TB@webhook",
+            "slack://xoxb:123-456-SECRETBOT@C001",
+            "not a url",
+        ] {
+            let err = slack_webhook_url(raw).unwrap_err();
+            assert!(!err.contains("SECRETBOT"), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_gotify_table_without_app_token_takes_it_from_env() {
+        let targets =
+            notifications("[notifications.push]\ntype = \"gotify\"\nurl = \"https://h\"\n");
+        match &targets["push"] {
+            NotificationTarget::Gotify { app_token, .. } => assert!(app_token.expose().is_empty()),
+            other => panic!("expected gotify, got {other:?}"),
+        }
+        let cfg = build_notifications(
+            targets,
+            env(&[("FRESHDOCK_NOTIFY_PUSH_APP_TOKEN", "env-token")]),
+        );
+        match &cfg.targets["push"] {
+            NotificationTarget::Gotify { app_token, .. } => {
+                assert_eq!(app_token.expose(), "env-token");
+            }
+            other => panic!("expected gotify, got {other:?}"),
+        }
+        let dispatcher = crate::notify::Dispatcher::from_config(
+            cfg,
+            crate::http::client().expect("http client"),
+        );
+        assert!(!dispatcher.is_empty());
+    }
+
+    #[test]
+    fn a_telegram_table_without_bot_token_takes_it_from_env() {
+        let targets = notifications("[notifications.tg]\ntype = \"telegram\"\nchat_id = \"42\"\n");
+        let cfg = build_notifications(targets, env(&[("FRESHDOCK_NOTIFY_TG_BOT_TOKEN", "1:abc")]));
+        match &cfg.targets["tg"] {
+            NotificationTarget::Telegram { bot_token, .. } => {
+                assert_eq!(bot_token.expose(), "1:abc");
+            }
+            other => panic!("expected telegram, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_table_left_without_its_token_is_skipped_by_the_dispatcher() {
+        let targets = notifications(
+            "[notifications.push]\ntype = \"gotify\"\nurl = \"https://h\"\n\n\
+             [notifications.tg]\ntype = \"telegram\"\nchat_id = \"42\"\n",
+        );
+        let dispatcher = crate::notify::Dispatcher::from_config(
+            build_notifications(targets, env(&[])),
+            crate::http::client().expect("http client"),
+        );
+        assert!(dispatcher.is_empty());
+    }
+
+    /// Run `build_notifications` on `pairs` alone and return the config and its logs.
+    fn notifications_with_logs(pairs: &[(&str, &str)]) -> (NotificationConfig, String) {
+        let mut cfg = None;
+        let out = capture_logs(|| cfg = Some(build_notifications(HashMap::new(), env(pairs))));
+        (cfg.expect("built"), out)
+    }
+
+    #[test]
+    fn env_url_gotify_trailing_slash_with_app_token_keeps_the_subpath() {
+        for (raw, base) in [
+            ("gotify://h/gotify/", "https://h/gotify"),
+            ("gotify://h:8080/a/b/?priority=3", "https://h:8080/a/b"),
+            ("gotify://h/", "https://h"),
+            ("gotify://h", "https://h"),
+        ] {
+            let (cfg, out) = notifications_with_logs(&[
+                ("FRESHDOCK_NOTIFY_PUSH_URL", raw),
+                ("FRESHDOCK_NOTIFY_PUSH_APP_TOKEN", "ENVSECRET"),
+            ]);
+            match &cfg.targets["push"] {
+                NotificationTarget::Gotify { url, app_token, .. } => {
+                    assert_eq!(url.expose(), base, "{raw}");
+                    assert_eq!(app_token.expose(), "ENVSECRET", "{raw}");
+                }
+                other => panic!("expected gotify from {raw}, got {other:?}"),
+            }
+            assert!(!out.contains("replaces the token"), "{raw}: {out}");
+        }
+    }
+
+    #[test]
+    fn env_app_token_replacing_a_url_token_warns() {
+        let (cfg, out) = notifications_with_logs(&[
+            ("FRESHDOCK_NOTIFY_PUSH_URL", "gotify://h/URLSECRET"),
+            ("FRESHDOCK_NOTIFY_PUSH_APP_TOKEN", "ENVSECRET"),
+        ]);
+        match &cfg.targets["push"] {
+            NotificationTarget::Gotify { url, app_token, .. } => {
+                assert_eq!(url.expose(), "https://h");
+                assert_eq!(app_token.expose(), "ENVSECRET");
+            }
+            other => panic!("expected gotify, got {other:?}"),
+        }
+        assert!(out.contains("replaces the token"), "{out}");
+        assert!(
+            !out.contains("URLSECRET") && !out.contains("ENVSECRET"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn env_app_token_over_a_file_token_does_not_warn() {
+        let targets = notifications(
+            "[notifications.push]\ntype = \"gotify\"\nurl = \"https://h\"\napp_token = \"file\"\n",
+        );
+        let out = capture_logs(|| {
+            build_notifications(
+                targets,
+                env(&[("FRESHDOCK_NOTIFY_PUSH_APP_TOKEN", "env-token")]),
+            );
+        });
+        assert!(!out.contains("replaces the token"), "{out}");
     }
 
     #[test]

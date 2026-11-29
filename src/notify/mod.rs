@@ -23,7 +23,9 @@ use std::sync::Arc;
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
-use crate::config::{NotificationConfig, NotificationTarget, SmtpTls, resolve_smtp_tls};
+use crate::config::{
+    NotificationConfig, NotificationTarget, SmtpTls, resolve_smtp_tls, slack_webhook_url,
+};
 use crate::format::short_digest;
 use crate::rollback::RollbackReason;
 use discord::DiscordNotifier;
@@ -286,15 +288,25 @@ fn build_target(
             bot_token,
             chat_id,
             triggers,
-        } => (
-            triggers,
-            Box::new(TelegramNotifier::new(
-                name,
-                bot_token,
-                chat_id,
-                http.clone(),
-            )),
-        ),
+        } => {
+            if bot_token.expose().is_empty() {
+                return Err(NotifyError::Config {
+                    name: name.to_string(),
+                    reason: "bot_token is empty (set it in the file or \
+                             FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN)"
+                        .to_string(),
+                });
+            }
+            (
+                triggers,
+                Box::new(TelegramNotifier::new(
+                    name,
+                    bot_token,
+                    chat_id,
+                    http.clone(),
+                )),
+            )
+        }
         NotificationTarget::Smtp {
             host,
             port,
@@ -333,16 +345,22 @@ fn build_target(
                 url.expose(),
                 &app_token,
                 priority,
-                http.clone(),
             )?),
         ),
         NotificationTarget::Slack {
             webhook_url,
             triggers,
-        } => (
-            triggers,
-            Box::new(SlackNotifier::new(name, webhook_url.expose(), http.clone())),
-        ),
+        } => {
+            let webhook_url =
+                slack_webhook_url(webhook_url.expose()).map_err(|reason| NotifyError::Config {
+                    name: name.to_string(),
+                    reason,
+                })?;
+            (
+                triggers,
+                Box::new(SlackNotifier::new(name, webhook_url, http.clone())),
+            )
+        }
     };
     let triggers = parse_triggers(name, raw_triggers)?;
     Ok(Target { triggers, notifier })
@@ -1020,6 +1038,78 @@ mod tests {
                 Ok(_) => panic!("{url} must be rejected"),
             }
         }
+    }
+
+    /// Build `target` as `name` and return the config error it must produce.
+    fn build_config_error(name: &str, target: NotificationTarget) -> String {
+        match build_target(name, target, &crate::http::client().expect("http client")) {
+            Err(NotifyError::Config { name: got, reason }) => {
+                assert_eq!(got, name);
+                reason
+            }
+            Err(e) => panic!("expected a config error, got {e}"),
+            Ok(_) => panic!("the target must be rejected"),
+        }
+    }
+
+    #[test]
+    fn build_target_rejects_an_empty_telegram_bot_token() {
+        use crate::config::Secret;
+        let reason = build_config_error(
+            "tg",
+            NotificationTarget::Telegram {
+                bot_token: Secret::default(),
+                chat_id: "42".into(),
+                triggers: None,
+            },
+        );
+        assert!(reason.contains("bot_token is empty"), "{reason}");
+    }
+
+    #[test]
+    fn build_target_resolves_a_slack_url_in_the_webhook_field() {
+        use crate::config::Secret;
+        let slack = |url: &str| NotificationTarget::Slack {
+            webhook_url: Secret::new(url),
+            triggers: None,
+        };
+        let http = crate::http::client().expect("http client");
+        for ok in [
+            "slack://hook:TA-TB-TC@webhook",
+            "slack://TA/TB/TC",
+            "https://hooks.slack.com/services/TA/TB/TC",
+        ] {
+            assert!(build_target("team", slack(ok), &http).is_ok(), "{ok}");
+        }
+        for bad in [
+            "slack://hook:TA-TB@webhook",
+            "discord://tok@id",
+            "hooks.slack.com/services/TA/TB/TC",
+        ] {
+            build_config_error("team", slack(bad));
+        }
+    }
+
+    #[test]
+    fn a_plain_http_gotify_target_warns_once_at_build() {
+        use crate::config::Secret;
+        let gotify = |url: &str| NotificationTarget::Gotify {
+            url: Secret::new(url),
+            app_token: Secret::new("GOTIFYSECRET"),
+            priority: None,
+            triggers: None,
+        };
+        let http = crate::http::client().expect("http client");
+        let out = capture_logs(|| {
+            assert!(build_target("push", gotify("http://h:8080"), &http).is_ok());
+        });
+        assert_eq!(out.matches("plain http").count(), 1, "{out}");
+        assert!(!out.contains("GOTIFYSECRET"), "{out}");
+
+        let out = capture_logs(|| {
+            assert!(build_target("push", gotify("https://h"), &http).is_ok());
+        });
+        assert!(!out.contains("plain http"), "{out}");
     }
 
     #[test]
