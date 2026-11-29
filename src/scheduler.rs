@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use bollard::models::ContainerSummary;
 use chrono::{DateTime, Local, TimeDelta};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -35,6 +36,10 @@ use crate::errors::AppError;
 use crate::health::{Clock, HealthConfig, HealthProbe};
 use crate::labels::{self, Mode, Policy};
 use crate::notify::{Dispatcher, NotifyEvent};
+use crate::portainer::PortainerBackend;
+use crate::portainer::redeploy::{
+    RedeployOutcome, RedeployRequest, Target, Unit, health_text, redeploy,
+};
 use crate::probe::{self, ProbeOutcome, ProbeTarget};
 use crate::registry::Registry;
 use crate::rollout::{self, AbortReason, RolloutConfig, RolloutReport, RolloutStep};
@@ -53,6 +58,8 @@ pub struct SchedulerConfig {
     /// Our own container's id prefix, when freshdock runs in a container, so
     /// `watch_all` never auto-targets the daemon itself (issue #79).
     pub own_id_prefix: Option<String>,
+    /// Apply updates through Portainer webhooks instead of the socket (#114).
+    pub portainer: Option<PortainerBackend>,
 }
 
 /// Default cron for a calendar mode when no `freshdock.schedule` override is
@@ -271,7 +278,11 @@ async fn run_tick<D, R>(
             continue;
         }
         if handled.contains(&name) {
-            debug!(container = %name, "scheduler: already updated by a compose rollout this tick");
+            if cfg.portainer.is_some() {
+                debug!(container = %name, "scheduler: already covered by this tick's Portainer stack redeploy");
+            } else {
+                debug!(container = %name, "scheduler: already updated by a compose rollout this tick");
+            }
             live.insert(name);
             continue;
         }
@@ -312,6 +323,12 @@ async fn run_tick<D, R>(
         if !states.contains_key(&name) {
             for note in labels::watchtower_diagnostics(c.labels.as_ref().unwrap_or(&empty)) {
                 warn!(container = %name, %note, "scheduler: watchtower label");
+            }
+            if cfg.portainer.is_some() && policy.hooks.post_update.is_some() {
+                warn!(container = %name, "scheduler: the post-update hook is not run in Portainer mode");
+            }
+            if cfg.portainer.is_some() && policy.cleanup && !settings.cleanup {
+                warn!(container = %name, "scheduler: freshdock.cleanup is ignored in Portainer mode");
             }
         }
         let state = states
@@ -359,6 +376,7 @@ async fn run_tick<D, R>(
             failed.get(&name).cloned(),
             &mut state.last_notified_digest,
             settings,
+            &containers,
         )
         .await;
 
@@ -379,6 +397,11 @@ async fn run_tick<D, R>(
             Some(UpdateOutcome::Rejected { digest, containers }) => {
                 for c in containers {
                     failed.insert(c, digest.clone());
+                }
+            }
+            Some(UpdateOutcome::RejectedEach(entries)) => {
+                for (c, digest) in entries {
+                    failed.insert(c, digest);
                 }
             }
             Some(UpdateOutcome::Landed { containers }) => {
@@ -408,6 +431,8 @@ enum Verdict {
     Updated,
     /// An update was due but did not land: rolled back or deferred.
     NotUpdated,
+    /// The same Portainer skip as last poll; counted as not updated, logged quietly.
+    StillSkipped,
     Pinned,
     /// An inspect, the registry probe, or the recreate itself failed.
     Failed,
@@ -417,7 +442,11 @@ impl Verdict {
     /// Did the probe compare a known local digest with upstream?
     fn digest_known(self) -> bool {
         match self {
-            Verdict::UpToDate | Verdict::Available | Verdict::Updated | Verdict::NotUpdated => true,
+            Verdict::UpToDate
+            | Verdict::Available
+            | Verdict::Updated
+            | Verdict::NotUpdated
+            | Verdict::StillSkipped => true,
             Verdict::UnknownDigest | Verdict::Pinned | Verdict::Failed => false,
         }
     }
@@ -434,6 +463,8 @@ struct RunSummary {
     available: usize,
     updated: usize,
     not_updated: usize,
+    /// The part of `not_updated` that only repeats an earlier poll.
+    repeated: usize,
     pinned: usize,
     failed: usize,
 }
@@ -447,6 +478,10 @@ impl RunSummary {
             Verdict::Available => &mut self.available,
             Verdict::Updated => &mut self.updated,
             Verdict::NotUpdated => &mut self.not_updated,
+            Verdict::StillSkipped => {
+                self.repeated += 1;
+                &mut self.not_updated
+            }
             Verdict::Pinned => &mut self.pinned,
             Verdict::Failed => &mut self.failed,
         };
@@ -476,7 +511,8 @@ impl RunSummary {
                 )
             };
         }
-        let eventful = self.available + self.updated + self.not_updated + self.failed > 0;
+        let eventful =
+            self.available + self.updated + (self.not_updated - self.repeated) + self.failed > 0;
         if self.scheduled || eventful {
             emit!(info);
         } else {
@@ -543,6 +579,8 @@ enum UpdateOutcome {
         digest: String,
         containers: Vec<String>,
     },
+    /// Container to the digest it must not retry, each its own.
+    RejectedEach(Vec<(String, String)>),
     Landed {
         containers: Vec<String>,
     },
@@ -565,6 +603,7 @@ async fn process_container<D, R>(
     last_failed: Option<String>,
     last_notified: &mut Option<String>,
     settings: ResolvedSettings,
+    tick_rows: &[ContainerSummary],
 ) -> Processed
 where
     D: DockerCheck + DockerOps + HealthProbe + Sync,
@@ -611,8 +650,30 @@ where
                 Mode::Live | Mode::Nightly | Mode::Weekly | Mode::Monthly => {
                     // Retrying the same digest would roll back forever.
                     if last_failed.as_deref() == Some(latest.as_str()) {
-                        info!(container = %name, %latest, "scheduler: this digest already failed the health gate; waiting for upstream to move");
+                        if cfg.portainer.is_some() {
+                            info!(container = %name, %latest, "scheduler: a Portainer redeploy to this digest already failed; waiting for upstream to move");
+                        } else {
+                            info!(container = %name, %latest, "scheduler: this digest already failed the health gate; waiting for upstream to move");
+                        }
                         return Processed::probed(Verdict::NotUpdated);
+                    }
+                    if let Some(backend) = cfg.portainer.as_ref() {
+                        return apply_portainer_update(
+                            docker,
+                            registry,
+                            backend,
+                            cfg,
+                            clock,
+                            name,
+                            policy,
+                            target.image.as_str(),
+                            &latest,
+                            dispatcher,
+                            last_notified,
+                            settings,
+                            tick_rows,
+                        )
+                        .await;
                     }
                     // Meaningful only once the tag carries upstream's digest.
                     let current_image = (local.update_available(&latest) == Some(false))
@@ -796,6 +857,227 @@ where
     }
 }
 
+/// Apply an update through a Portainer webhook (#114); read-only, never propagates an error.
+#[allow(clippy::too_many_arguments)]
+async fn apply_portainer_update<D, R>(
+    docker: &D,
+    registry: &R,
+    backend: &PortainerBackend,
+    cfg: &SchedulerConfig,
+    clock: &impl Clock,
+    name: &str,
+    policy: &Policy,
+    image: &str,
+    latest: &str,
+    dispatcher: &Dispatcher,
+    last_notified: &mut Option<String>,
+    settings: ResolvedSettings,
+    tick_rows: &[ContainerSummary],
+) -> Processed
+where
+    D: DockerCheck + HealthProbe + Sync,
+    R: Registry + Sync,
+{
+    // Bound to the id this tick checked, so a same-named swap cannot be fired.
+    let Some(checked_id) = tick_rows
+        .iter()
+        .find(|c| container_name(c) == name)
+        .and_then(|c| c.id.clone())
+        .filter(|id| !id.is_empty())
+    else {
+        warn!(container = %name, "scheduler: the daemon listed no container id; not redeploying");
+        return Processed::probed(Verdict::Failed);
+    };
+    let req = RedeployRequest {
+        target: Target::Id(&checked_id),
+        compose_aware: settings.compose_aware,
+        expect_new_image: true,
+        own_id_prefix: cfg.own_id_prefix.as_deref(),
+    };
+    let result = redeploy(
+        docker,
+        backend.api.as_ref(),
+        &backend.timing,
+        &cfg.health,
+        clock,
+        req,
+    )
+    .await;
+    let (unit, reason) = match result {
+        Ok(RedeployOutcome::Updated { unit, replaced }) => {
+            let rows = docker.list_running().await.ok();
+            let mut verdicts = Vec::new();
+            for r in &replaced {
+                info!(container = %r.name, new_id = %r.new_id, "scheduler: updated through Portainer");
+                let row = member_row(&r.name, rows.as_deref(), tick_rows);
+                let member_policy = if r.name == name {
+                    Some(policy.clone())
+                } else {
+                    let member_labels = row.and_then(|c| c.labels.clone()).unwrap_or_default();
+                    labels::parse_policy(&member_labels, settings.policy_defaults()).ok()
+                };
+                let Some(p) = member_policy.filter(|p| p.enabled && p.mode != Mode::Off) else {
+                    continue;
+                };
+                verdicts.push(Verdict::Updated);
+                if p.notify {
+                    let member_image = match row {
+                        Some(c) => probe::resolve_target(docker, c).await.ok().map(|t| t.image),
+                        None => None,
+                    }
+                    .unwrap_or_else(|| {
+                        if r.name == name {
+                            image.to_owned()
+                        } else {
+                            String::new()
+                        }
+                    });
+                    dispatcher
+                        .dispatch(&NotifyEvent::UpdateSucceeded {
+                            container: r.name.clone(),
+                            image: member_image,
+                            new_id: r.new_id.clone(),
+                        })
+                        .await;
+                }
+            }
+            return Processed {
+                handled: unit.members(),
+                outcome: Some(UpdateOutcome::Landed {
+                    containers: replaced.into_iter().map(|r| r.name).collect(),
+                }),
+                verdicts,
+            };
+        }
+        Ok(RedeployOutcome::Skipped { unit, reason }) => {
+            // Same situation as watch mode: known, not applied, so once per digest.
+            let repeat = last_notified.as_deref() == Some(latest);
+            if repeat {
+                debug!(container = %name, %reason, "scheduler: Portainer redeploy still skipped");
+            } else {
+                warn!(container = %name, %reason, "scheduler: update available but not applied");
+                if policy.notify {
+                    dispatcher
+                        .dispatch(&NotifyEvent::RedeploySkipped {
+                            container: name.to_owned(),
+                            image: image.to_owned(),
+                            latest_digest: latest.to_owned(),
+                            reason: reason.to_string(),
+                        })
+                        .await;
+                }
+                *last_notified = Some(latest.to_owned());
+            }
+            return Processed {
+                handled: unit.map_or_else(|| vec![name.to_owned()], |u| u.members()),
+                outcome: None,
+                verdicts: vec![if repeat {
+                    Verdict::StillSkipped
+                } else {
+                    Verdict::NotUpdated
+                }],
+            };
+        }
+        Ok(RedeployOutcome::Unhealthy {
+            unit,
+            container,
+            health,
+        }) => {
+            let reason = format!(
+                "{container} failed its health gate after the redeploy ({})",
+                health_text(health)
+            );
+            (unit, reason)
+        }
+        Ok(RedeployOutcome::NotLanded { unit, cause }) => (unit, cause.to_string()),
+        Err(e) => {
+            warn!(container = %name, error = %e, "scheduler: Portainer redeploy failed; daemon continues");
+            return Processed {
+                handled: vec![name.to_owned()],
+                outcome: None,
+                verdicts: vec![Verdict::Failed],
+            };
+        }
+    };
+    warn!(container = %name, %reason, "scheduler: Portainer redeploy did not land; not rolled back");
+    if policy.notify {
+        dispatcher
+            .dispatch(&NotifyEvent::RedeployFailed {
+                container: name.to_owned(),
+                image: image.to_owned(),
+                reason,
+            })
+            .await;
+    }
+    let mut rejected = vec![(name.to_owned(), latest.to_owned())];
+    rejected.extend(pending_member_digests(docker, registry, &unit, name, settings).await);
+    Processed {
+        handled: unit.members(),
+        outcome: Some(UpdateOutcome::RejectedEach(rejected)),
+        verdicts: vec![Verdict::Failed],
+    }
+}
+
+/// A replaced member's row after the redeploy, else its row from before it.
+fn member_row<'a>(
+    name: &str,
+    after: Option<&'a [ContainerSummary]>,
+    before: &'a [ContainerSummary],
+) -> Option<&'a ContainerSummary> {
+    let find = |rows: &'a [ContainerSummary]| rows.iter().find(|c| container_name(c) == name);
+    after.and_then(find).or_else(|| find(before))
+}
+
+/// Each other enabled stack member with an update of its own, and that update's digest.
+async fn pending_member_digests<D, R>(
+    docker: &D,
+    registry: &R,
+    unit: &Unit,
+    trigger: &str,
+    settings: ResolvedSettings,
+) -> Vec<(String, String)>
+where
+    D: DockerCheck + Sync,
+    R: Registry + Sync,
+{
+    let Unit::Stack { members, .. } = unit else {
+        return Vec::new();
+    };
+    let Ok(rows) = docker.list_running().await else {
+        return Vec::new();
+    };
+    let mut pending = Vec::new();
+    for row in rows.iter().filter(|c| {
+        let n = container_name(c);
+        n != trigger && members.contains(&n)
+    }) {
+        let member_labels = row.labels.clone().unwrap_or_default();
+        let active = !labels::explicitly_opts_out(&member_labels)
+            && labels::parse_policy(&member_labels, settings.policy_defaults())
+                .is_ok_and(|p| p.enabled && !matches!(p.mode, Mode::Off | Mode::Watch));
+        if !active {
+            continue;
+        }
+        let Ok(target) = probe::resolve_target(docker, row).await else {
+            continue;
+        };
+        if let ProbeOutcome::Fetched {
+            local,
+            latest,
+            tag_image_id,
+        } = probe::probe_image(docker, registry, &target.image).await
+            && local.update_available_for(
+                &latest,
+                target.image_id.as_deref(),
+                tag_image_id.as_deref(),
+            ) == Some(true)
+        {
+            pending.push((container_name(row), latest));
+        }
+    }
+    pending
+}
+
 /// Log a finished rollout and notify on it. Success stays per-container, the
 /// notification operators already have rules for, and each one honours its own
 /// `freshdock.notify`. An abort is per project, so it follows the policy of the
@@ -878,6 +1160,7 @@ mod tests {
             tick: Duration::from_secs(60),
             health: HealthConfig::default(),
             own_id_prefix: None,
+            portainer: None,
         }
     }
 
@@ -1117,6 +1400,23 @@ mod tests {
         }
         fn creates(&self) -> usize {
             self.creates.load(Ordering::SeqCst)
+        }
+        /// Point `name` at another image reference, as a changed compose file would.
+        fn retag(&self, name: &str, reference: &str) {
+            for c in self.containers.lock().unwrap().iter_mut() {
+                if container_name(c) == name {
+                    c.image = Some(reference.to_owned());
+                }
+            }
+        }
+        /// What a Portainer redeploy leaves behind: `name` under a new id and image.
+        fn replace(&self, name: &str, new_id: &str, image_id: &str) {
+            for c in self.containers.lock().unwrap().iter_mut() {
+                if container_name(c) == name {
+                    c.id = Some(new_id.to_owned());
+                    c.image_id = Some(image_id.to_owned());
+                }
+            }
         }
     }
 
@@ -1807,6 +2107,7 @@ mod tests {
             tick: Duration::from_secs(3600),
             health: HealthConfig::default(),
             own_id_prefix: None,
+            portainer: None,
         };
 
         let handle = tokio::spawn(async move {
@@ -3398,5 +3699,567 @@ mod tests {
             .await;
             assert_eq!(out.contains("stale: list_running failed"), warns, "{out}");
         }
+    }
+
+    // --- Portainer backend (issue #114) ---
+
+    use crate::portainer::redeploy::RedeployTiming;
+    use crate::portainer::{
+        PortainerApi, PortainerBackend, PortainerError, Stack, TriggerResult, Webhook, WebhookToken,
+    };
+    use std::sync::Arc;
+
+    const HOOK_TOKEN: &str = "05de31a2-79fa-4644-9c12-faa67e5c49f0";
+
+    /// Scripted Portainer that applies its swaps to a shared [`FakeNode`].
+    struct TickPortainer {
+        node: Arc<FakeNode>,
+        stacks: Vec<Stack>,
+        /// Container ids with a container webhook.
+        hooked: HashSet<String>,
+        /// What firing does: (name, new id, new image id).
+        swaps: Vec<(&'static str, &'static str, &'static str)>,
+        /// Reference changes firing makes: (name, new reference).
+        retags: Vec<(&'static str, &'static str)>,
+        fired: AtomicUsize,
+        lookups: AtomicUsize,
+        fail: bool,
+    }
+
+    impl TickPortainer {
+        /// A Portainer with nothing configured over `node`.
+        fn new(node: &Arc<FakeNode>) -> Self {
+            Self {
+                node: node.clone(),
+                stacks: Vec::new(),
+                hooked: HashSet::new(),
+                swaps: Vec::new(),
+                retags: Vec::new(),
+                fired: AtomicUsize::new(0),
+                lookups: AtomicUsize::new(0),
+                fail: false,
+            }
+        }
+        /// Enable a container webhook for container id `id`.
+        fn hook(mut self, id: &str) -> Self {
+            self.hooked.insert(id.to_owned());
+            self
+        }
+        /// A stack with a webhook.
+        fn stack(mut self, name: &str) -> Self {
+            self.stacks.push(Stack {
+                id: 1,
+                name: name.to_owned(),
+                endpoint_id: 1,
+                webhook: WebhookToken::parse(HOOK_TOKEN),
+                ..Default::default()
+            });
+            self
+        }
+        /// Replace `name` with `new_id` on `image_id` when a webhook fires.
+        fn swaps(mut self, swaps: &[(&'static str, &'static str, &'static str)]) -> Self {
+            self.swaps = swaps.to_vec();
+            self
+        }
+        /// Webhooks fired so far.
+        fn fired(&self) -> usize {
+            self.fired.load(Ordering::SeqCst)
+        }
+    }
+
+    /// An unreachable Portainer.
+    fn portainer_down() -> PortainerError {
+        PortainerError::Status {
+            op: "list webhooks",
+            status: reqwest::StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    #[async_trait]
+    impl PortainerApi for TickPortainer {
+        /// The scripted stacks.
+        async fn stacks(&self) -> Result<Vec<Stack>, PortainerError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(portainer_down());
+            }
+            Ok(self.stacks.clone())
+        }
+        /// The scripted stack, never deploying.
+        async fn stack(&self, id: u64) -> Result<Stack, PortainerError> {
+            self.stacks
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .ok_or_else(portainer_down)
+        }
+        /// The webhook for a hooked container id.
+        async fn container_webhook(
+            &self,
+            container_id: &str,
+        ) -> Result<Option<WebhookToken>, PortainerError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(portainer_down());
+            }
+            Ok(self
+                .hooked
+                .contains(container_id)
+                .then(|| WebhookToken::parse(HOOK_TOKEN))
+                .flatten())
+        }
+        /// Count the POST and apply the swaps.
+        async fn trigger(&self, _hook: &Webhook) -> Result<TriggerResult, PortainerError> {
+            self.fired.fetch_add(1, Ordering::SeqCst);
+            for (name, id, image) in &self.swaps {
+                self.node.replace(name, id, image);
+            }
+            for (name, reference) in &self.retags {
+                self.node.retag(name, reference);
+            }
+            Ok(TriggerResult::Accepted)
+        }
+    }
+
+    /// Every-tick polling with updates going through `api`.
+    fn portainer_cfg(api: &Arc<TickPortainer>) -> SchedulerConfig {
+        SchedulerConfig {
+            portainer: Some(PortainerBackend {
+                api: api.clone(),
+                timing: RedeployTiming::new(Duration::from_secs(60)),
+                endpoint_id: 1,
+            }),
+            ..every_tick()
+        }
+    }
+
+    /// One tick with carried state and a caller-supplied dispatcher.
+    async fn portainer_tick(
+        node: &FakeNode,
+        reg: &FakeRegistry,
+        cfg: &SchedulerConfig,
+        dispatcher: &Dispatcher,
+        st: &mut TickState,
+    ) {
+        let (_tx, rx) = watch::channel(false);
+        run_tick(
+            node,
+            reg,
+            cfg,
+            &TokioClock,
+            &now,
+            &mut st.states,
+            &mut st.warned,
+            &mut st.failed,
+            &rx,
+            dispatcher,
+            ResolvedSettings::default(),
+        )
+        .await;
+    }
+
+    /// A live `web` container, with `notify` and an image id.
+    fn portainer_web(notify: bool) -> Arc<FakeNode> {
+        let mut web = notifying_container("live", notify);
+        web[0].image_id = Some("img-old".to_owned());
+        web[0].labels.as_mut().unwrap().insert(
+            "freshdock.lifecycle.post-update".into(),
+            "/notify.sh".into(),
+        );
+        Arc::new(FakeNode::new(web, DIG_A))
+    }
+
+    /// Portainer mode only reads the socket: no create, no exec, one webhook.
+    #[tokio::test]
+    async fn portainer_backend_never_calls_docker_writes() {
+        let node = portainer_web(false);
+        let api = Arc::new(
+            TickPortainer::new(&node)
+                .hook("id-web")
+                .swaps(&[("web", "id-web-2", "img-new")]),
+        );
+        let reg = FakeRegistry::new(DIG_B);
+        let mut st = TickState::default();
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &Dispatcher::noop(),
+            &mut st,
+        )
+        .await;
+        assert_eq!(node.creates(), 0, "no local recreate");
+        assert_eq!(
+            node.hook_calls(),
+            0,
+            "no exec, not even the post-update hook"
+        );
+        assert_eq!(api.fired(), 1);
+    }
+
+    /// A landed redeploy sends the usual success notification.
+    #[tokio::test]
+    async fn portainer_update_notifies_success() {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .and(body_partial_json(
+                json!({"event": "succeeded", "container": "web"}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let node = portainer_web(true);
+        let api = Arc::new(
+            TickPortainer::new(&node)
+                .hook("id-web")
+                .swaps(&[("web", "id-web-2", "img-new")]),
+        );
+        let reg = FakeRegistry::new(DIG_B);
+        let mut st = TickState::default();
+        let dispatcher = webhook_dispatcher(server.uri());
+        portainer_tick(&node, &reg, &portainer_cfg(&api), &dispatcher, &mut st).await;
+        assert!(st.failed.is_empty());
+    }
+
+    /// Two enabled services of one stack with updates fire the stack webhook once.
+    #[tokio::test]
+    async fn portainer_stack_siblings_updating_in_one_tick_trigger_once() {
+        let labels = |service: &'static str| {
+            [
+                ("freshdock.enable", "true"),
+                ("freshdock.mode", "live"),
+                ("com.docker.compose.project", "shop"),
+                ("com.docker.compose.service", service),
+            ]
+        };
+        let node = Arc::new(FakeNode::new(
+            vec![
+                summary("shop-web-1", "alpine:3.19", &labels("web")),
+                summary("shop-api-1", "alpine:3.19", &labels("api")),
+            ],
+            DIG_A,
+        ));
+        let api = Arc::new(TickPortainer::new(&node).stack("shop").swaps(&[
+            ("shop-web-1", "id-web-2", "img-new"),
+            ("shop-api-1", "id-api-2", "img-new"),
+        ]));
+        let reg = FakeRegistry::new(DIG_B);
+        let mut st = TickState::default();
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &Dispatcher::noop(),
+            &mut st,
+        )
+        .await;
+        assert_eq!(api.fired(), 1, "one stack, one webhook");
+        assert_eq!(node.creates(), 0);
+    }
+
+    /// A sibling covered by this tick's stack redeploy is described as such, not as a rollout.
+    #[tokio::test]
+    async fn portainer_mode_names_the_stack_redeploy_for_a_covered_sibling() {
+        let node = shop_node(false);
+        let api = Arc::new(TickPortainer::new(&node).stack("shop").swaps(&[
+            ("shop-web-1", "id-web-2", "img-new"),
+            ("shop-api-1", "id-api-2", "img-new"),
+        ]));
+        let reg = FakeRegistry::new(DIG_B);
+        let (logs, _guard) = crate::testlog::capture_debug();
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &Dispatcher::noop(),
+            &mut TickState::default(),
+        )
+        .await;
+        let text = logs.text();
+        assert!(
+            text.contains("already covered by this tick's Portainer stack redeploy"),
+            "{text}"
+        );
+        assert!(!text.contains("compose rollout"), "{text}");
+    }
+
+    /// After the first warning, the same skip every poll keeps the run summary at debug.
+    #[tokio::test]
+    async fn a_repeated_portainer_skip_is_quiet() {
+        let node = portainer_web(false);
+        let api = Arc::new(TickPortainer::new(&node));
+        let reg = FakeRegistry::new(DIG_B);
+        let cfg = portainer_cfg(&api);
+        let mut st = TickState::default();
+        let (first, guard) = crate::testlog::capture();
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        drop(guard);
+        assert!(first.text().contains("run summary"), "{}", first.text());
+        let (second, _guard) = crate::testlog::capture();
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        assert!(second.text().is_empty(), "{}", second.text());
+    }
+
+    /// A container without a webhook is reported once per upstream digest.
+    #[tokio::test]
+    async fn portainer_missing_webhook_notifies_once_per_digest() {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .and(body_partial_json(
+                json!({"event": "available", "container": "web"}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let node = portainer_web(true);
+        let api = Arc::new(TickPortainer::new(&node));
+        let reg = FakeRegistry::new(DIG_B);
+        let cfg = portainer_cfg(&api);
+        let dispatcher = webhook_dispatcher(server.uri());
+        let mut st = TickState::default();
+        portainer_tick(&node, &reg, &cfg, &dispatcher, &mut st).await;
+        portainer_tick(&node, &reg, &cfg, &dispatcher, &mut st).await;
+        reg.set_digest(DIG_C);
+        portainer_tick(&node, &reg, &cfg, &dispatcher, &mut st).await;
+        assert_eq!(api.fired(), 0);
+    }
+
+    /// A webhook that did not deliver the new image is not fired again for that digest.
+    #[tokio::test]
+    async fn portainer_not_landed_digest_is_not_refired() {
+        let node = portainer_web(false);
+        let api = Arc::new(
+            TickPortainer::new(&node)
+                .hook("id-web")
+                .hook("id-web-2")
+                .swaps(&[("web", "id-web-2", "img-old")]),
+        );
+        let reg = FakeRegistry::new(DIG_B);
+        let cfg = portainer_cfg(&api);
+        let mut st = TickState::default();
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        assert_eq!(st.failed.get("web").map(String::as_str), Some(DIG_B));
+        let (logs, _guard) = crate::testlog::capture();
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        assert_eq!(api.fired(), 1, "the same digest must not loop");
+        let text = logs.text();
+        assert!(
+            text.contains("a Portainer redeploy to this digest already failed"),
+            "{text}"
+        );
+        assert!(!text.contains("failed the health gate"), "{text}");
+    }
+
+    /// An unreachable Portainer fails the container this cycle and is retried next cycle.
+    #[tokio::test]
+    async fn portainer_api_failure_keeps_the_daemon_up_and_retries_next_cycle() {
+        let node = portainer_web(false);
+        let mut api = TickPortainer::new(&node).hook("id-web");
+        api.fail = true;
+        let api = Arc::new(api);
+        let reg = FakeRegistry::new(DIG_B);
+        let cfg = portainer_cfg(&api);
+        let mut st = TickState::default();
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        assert_eq!(
+            api.lookups.load(Ordering::SeqCst),
+            2,
+            "retried on the next cycle"
+        );
+        assert_eq!(api.fired(), 0);
+        assert!(
+            st.failed.is_empty(),
+            "an API error is not a rejected digest"
+        );
+    }
+
+    /// Watch mode stays report-only with a Portainer backend.
+    #[tokio::test]
+    async fn portainer_watch_mode_never_fires_a_webhook() {
+        let node = Arc::new(FakeNode::new(notifying_container("watch", false), DIG_A));
+        let api = Arc::new(TickPortainer::new(&node).hook("id-web"));
+        let reg = FakeRegistry::new(DIG_B);
+        let mut st = TickState::default();
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &Dispatcher::noop(),
+            &mut st,
+        )
+        .await;
+        assert_eq!(api.fired(), 0);
+        assert_eq!(api.lookups.load(Ordering::SeqCst), 0);
+    }
+
+    /// A live, enabled `shop` stack of `shop-web-1` and `shop-api-1` on image `img-old`.
+    fn shop_node(notify: bool) -> Arc<FakeNode> {
+        let notify = if notify { "true" } else { "false" };
+        let member = |name: &str, service: &str| {
+            let mut c = summary(
+                name,
+                "alpine:3.19",
+                &[
+                    ("freshdock.enable", "true"),
+                    ("freshdock.mode", "live"),
+                    ("freshdock.notify", notify),
+                    ("com.docker.compose.project", "shop"),
+                    ("com.docker.compose.service", service),
+                ],
+            );
+            c.image_id = Some("img-old".to_owned());
+            c
+        };
+        Arc::new(FakeNode::new(
+            vec![member("shop-web-1", "web"), member("shop-api-1", "api")],
+            DIG_A,
+        ))
+    }
+
+    /// A stack update that did not land records every member's own digest, so none re-fires it.
+    #[tokio::test(start_paused = true)]
+    async fn portainer_stack_failure_records_each_members_own_digest() {
+        let node = shop_node(false);
+        let api = Arc::new(TickPortainer::new(&node).stack("shop").swaps(&[
+            ("shop-web-1", "id-web-2", "img-old"),
+            ("shop-api-1", "id-api-2", "img-old"),
+        ]));
+        let reg = FakeRegistry::new(DIG_B);
+        let cfg = portainer_cfg(&api);
+        let mut st = TickState::default();
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        assert_eq!(st.failed.get("shop-api-1").map(String::as_str), Some(DIG_B));
+        portainer_tick(&node, &reg, &cfg, &Dispatcher::noop(), &mut st).await;
+        assert_eq!(
+            api.fired(),
+            1,
+            "the sibling must not redeploy the stack again"
+        );
+    }
+
+    /// A stack update notifies and counts every enabled member it replaced.
+    #[tokio::test]
+    async fn portainer_stack_update_notifies_and_counts_each_enabled_member() {
+        let server = MockServer::start().await;
+        for container in ["shop-web-1", "shop-api-1"] {
+            Mock::given(wm_method("POST"))
+                .and(body_partial_json(
+                    json!({"event": "succeeded", "container": container}),
+                ))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let node = shop_node(true);
+        let api = Arc::new(TickPortainer::new(&node).stack("shop").swaps(&[
+            ("shop-web-1", "id-web-2", "img-new"),
+            ("shop-api-1", "id-api-2", "img-new"),
+        ]));
+        let reg = FakeRegistry::new(DIG_B);
+        let (logs, _guard) = crate::testlog::capture();
+        let dispatcher = webhook_dispatcher(server.uri());
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &dispatcher,
+            &mut TickState::default(),
+        )
+        .await;
+        assert!(logs.text().contains("updated=2"), "{}", logs.text());
+    }
+
+    /// A per-container cleanup label is not silently dropped in Portainer mode.
+    #[tokio::test]
+    async fn portainer_mode_warns_about_a_cleanup_label() {
+        let mut web = notifying_container("live", false);
+        web[0]
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("freshdock.cleanup".into(), "true".into());
+        let node = Arc::new(FakeNode::new(web, DIG_A));
+        let api = Arc::new(TickPortainer::new(&node));
+        let reg = FakeRegistry::new(DIG_B);
+        let (logs, _guard) = crate::testlog::capture();
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &Dispatcher::noop(),
+            &mut TickState::default(),
+        )
+        .await;
+        assert!(
+            logs.text()
+                .contains("freshdock.cleanup is ignored in Portainer mode"),
+            "{}",
+            logs.text()
+        );
+    }
+
+    /// Every success notice of a stack names the reference the container runs after the redeploy.
+    #[tokio::test]
+    async fn portainer_stack_notifications_name_the_reference_after_the_redeploy() {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        for container in ["shop-web-1", "shop-api-1"] {
+            Mock::given(wm_method("POST"))
+                .and(body_partial_json(
+                    json!({"event": "succeeded", "container": container}),
+                ))
+                .and(body_string_contains("was updated to alpine:3.20"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let node = shop_node(true);
+        let mut api = TickPortainer::new(&node).stack("shop").swaps(&[
+            ("shop-web-1", "id-web-2", "img-new"),
+            ("shop-api-1", "id-api-2", "img-new"),
+        ]);
+        api.retags = vec![("shop-web-1", "alpine:3.20"), ("shop-api-1", "alpine:3.20")];
+        let api = Arc::new(api);
+        let reg = FakeRegistry::new(DIG_B);
+        let dispatcher = webhook_dispatcher(server.uri());
+        portainer_tick(
+            &node,
+            &reg,
+            &portainer_cfg(&api),
+            &dispatcher,
+            &mut TickState::default(),
+        )
+        .await;
+    }
+
+    /// A failed post-deploy listing falls back to the tick's own rows, so siblings keep their policy.
+    #[test]
+    fn a_member_row_falls_back_to_the_rows_from_before_the_redeploy() {
+        let before = vec![summary(
+            "shop-api-1",
+            "alpine:3.19",
+            &[("freshdock.notify", "true")],
+        )];
+        let row = member_row("shop-api-1", None, &before).expect("the pre-deploy row");
+        assert_eq!(
+            row.labels
+                .as_ref()
+                .unwrap()
+                .get("freshdock.notify")
+                .map(String::as_str),
+            Some("true")
+        );
+        let after = vec![summary("shop-api-1", "alpine:3.20", &[])];
+        let row = member_row("shop-api-1", Some(&after), &before).unwrap();
+        assert_eq!(
+            row.image.as_deref(),
+            Some("alpine:3.20"),
+            "a fresh row wins"
+        );
     }
 }

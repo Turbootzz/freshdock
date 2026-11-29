@@ -11,11 +11,12 @@ use chrono::Local;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::config::{CredentialStore, NotificationConfig, ResolvedSettings};
+use crate::config::{CredentialStore, NotificationConfig, PortainerConfig, ResolvedSettings};
 use crate::docker::Docker;
 use crate::errors::AppError;
 use crate::health::{HealthConfig, TokioClock};
 use crate::notify::Dispatcher;
+use crate::portainer::{PortainerApi, PortainerBackend, PortainerClient, RedeployTiming};
 use crate::registry::digest::OciRegistry;
 use crate::scheduler::{self, SchedulerConfig};
 
@@ -27,6 +28,7 @@ pub async fn run(
     credentials: Arc<CredentialStore>,
     notifications: NotificationConfig,
     settings: ResolvedSettings,
+    portainer: Option<PortainerConfig>,
 ) -> Result<(), AppError> {
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -34,6 +36,10 @@ pub async fn run(
     );
     // Built before the Docker connect so a missing CA store fails the start.
     let client = crate::http::client()?;
+    let portainer = match portainer {
+        Some(p) => Some(portainer_backend(&p, settings).await?),
+        None => None,
+    };
     let docker = Docker::connect(credentials.clone()).await?;
     let registry = OciRegistry::with_client(client.clone(), credentials);
     // Build the dispatcher once from config, sharing one HTTP client with the
@@ -54,6 +60,7 @@ pub async fn run(
         tick: Duration::from_secs(tick_secs),
         health: HealthConfig::default(),
         own_id_prefix: crate::selfid::own_container_id_prefix(),
+        portainer,
     };
     if settings.watch_all {
         match cfg.own_id_prefix.as_deref() {
@@ -96,6 +103,55 @@ pub async fn run(
     }
 }
 
+/// Build and report the Portainer backend; an unreachable Portainer only warns.
+async fn portainer_backend(
+    p: &PortainerConfig,
+    settings: ResolvedSettings,
+) -> Result<PortainerBackend, AppError> {
+    let api = PortainerClient::new(crate::http::client_without_redirects()?, p);
+    info!(
+        endpoint_id = p.endpoint_id,
+        host = p.url.host_str().unwrap_or_default(),
+        "redeploy backend: portainer (Docker access is read-only)"
+    );
+    if settings.cleanup || settings.prune_dangling {
+        warn!(
+            "cleanup and prune_dangling need Docker write access and are ignored in Portainer mode"
+        );
+    }
+    check_portainer(&api, p.endpoint_id).await;
+    Ok(PortainerBackend {
+        api: Arc::new(api),
+        timing: RedeployTiming::new(p.deploy_timeout),
+        endpoint_id: p.endpoint_id,
+    })
+}
+
+/// Report at startup whether Portainer answers and the endpoint and its stacks are visible.
+async fn check_portainer(api: &dyn PortainerApi, endpoint_id: u32) {
+    match api.endpoint_visible().await {
+        Ok(true) => {}
+        Ok(false) => warn!(
+            endpoint_id,
+            "portainer: endpoint {endpoint_id} does not exist or is not visible to this API key"
+        ),
+        Err(e) => {
+            warn!(error = %e, "portainer: API check failed; will retry when an update is due");
+            return;
+        }
+    }
+    match api.stacks().await {
+        Ok(stacks) if stacks.is_empty() => info!(
+            stacks = 0,
+            "portainer: API reachable, but no stacks are visible on this endpoint; if some exist, the API key's user may lack access to them"
+        ),
+        Ok(stacks) => info!(stacks = stacks.len(), "portainer: API reachable"),
+        Err(e) => {
+            warn!(error = %e, "portainer: API check failed; will retry when an update is due")
+        }
+    }
+}
+
 /// Resolve on the first SIGINT (Ctrl-C) or, on Unix, SIGTERM.
 async fn wait_for_signal() {
     #[cfg(unix)]
@@ -116,5 +172,51 @@ async fn wait_for_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Secret;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A client for endpoint 3 of the Portainer at `uri`.
+    fn client(uri: &str) -> PortainerClient {
+        let cfg = PortainerConfig {
+            url: url::Url::parse(uri).unwrap(),
+            api_key: Secret::new("ptr_key"),
+            endpoint_id: 3,
+            deploy_timeout: Duration::from_secs(5),
+        };
+        PortainerClient::new(crate::http::client_without_redirects().unwrap(), &cfg)
+    }
+
+    /// A missing endpoint and an empty stack list are both called out at startup.
+    #[tokio::test]
+    async fn startup_check_names_a_missing_endpoint_and_invisible_stacks() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/endpoints/3"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/stacks"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+        let (logs, _guard) = crate::testlog::capture();
+        check_portainer(&client(&server.uri()), 3).await;
+        let text = logs.text();
+        assert!(
+            text.contains("endpoint 3 does not exist or is not visible to this API key"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no stacks are visible on this endpoint"),
+            "{text}"
+        );
     }
 }

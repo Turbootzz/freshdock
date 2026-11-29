@@ -66,6 +66,9 @@ on and this one still runs the image it pointed at before. Its row shows `-` for
 `yes` for `update?` even though that digest is already in the local store. The
 update then recreates it from the image the tag resolves to now.
 
+With [Portainer mode](portainer.md) configured, one line after the table names the
+backend. `check` never calls Portainer.
+
 Examples:
 
 ```bash
@@ -103,6 +106,13 @@ a script can tell a refusal from a completed update. Any other mode, `watch`
 included, is allowed because you typed the command yourself. Exit `1` means only
 that: an update that was rolled back exits `0` (the previous container is running
 again), and so does a hook skip.
+
+In [Portainer mode](portainer.md) the same gate applies, then the container's stack
+or container webhook is fired and the result health-gated, with no rollback. The
+container must be running, and a new image is not required; for a stack, compose
+only recreates a service whose image or configuration changed. A skip (no webhook,
+a pre-update hook) or a failed redeploy prints why and exits `0`; a refusal, a
+container that is not running, or a Portainer API error exits `1`.
 
 ---
 

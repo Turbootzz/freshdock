@@ -54,6 +54,17 @@ pub enum DockerError {
 }
 
 impl DockerError {
+    /// The daemon answered 404: the container or image does not exist.
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            DockerError::Bollard(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        )
+    }
+
     /// A registry rate limit that clears within seconds. Docker Hub's pull
     /// quota resets in hours, so it doesn't count.
     pub fn is_transient_rate_limit(&self) -> bool {
@@ -571,7 +582,7 @@ pub(crate) fn container_reference(mode: &str) -> Option<&str> {
 /// create time, older ones keep whatever was given. Prefixes shorter than 12
 /// characters are rejected — Docker's own short-id width — as too weak to
 /// attribute the reference to this container.
-fn network_mode_references(mode: &str, name: &str, full_id: &str) -> bool {
+pub(crate) fn network_mode_references(mode: &str, name: &str, full_id: &str) -> bool {
     let Some(reference) = container_reference(mode) else {
         return false;
     };

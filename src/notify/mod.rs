@@ -132,16 +132,31 @@ pub enum NotifyEvent {
     },
     /// Running images past their stale threshold, one digest per sweep.
     StaleImages { images: Vec<StaleImage> },
+    /// Portainer mode found an update but fired no webhook (issue #114).
+    RedeploySkipped {
+        container: String,
+        image: String,
+        latest_digest: String,
+        reason: String,
+    },
+    /// Portainer mode fired a webhook and the update did not land healthy.
+    RedeployFailed {
+        container: String,
+        image: String,
+        reason: String,
+    },
 }
 
 impl NotifyEvent {
     pub fn trigger(&self) -> Trigger {
         match self {
-            NotifyEvent::UpdateAvailable { .. } => Trigger::Available,
-            NotifyEvent::UpdateSucceeded { .. } => Trigger::Succeeded,
-            NotifyEvent::UpdateFailed { .. } | NotifyEvent::RolloutAborted { .. } => {
-                Trigger::Failed
+            NotifyEvent::UpdateAvailable { .. } | NotifyEvent::RedeploySkipped { .. } => {
+                Trigger::Available
             }
+            NotifyEvent::UpdateSucceeded { .. } => Trigger::Succeeded,
+            NotifyEvent::UpdateFailed { .. }
+            | NotifyEvent::RolloutAborted { .. }
+            | NotifyEvent::RedeployFailed { .. } => Trigger::Failed,
             NotifyEvent::StaleImages { .. } => Trigger::Stale,
         }
     }
@@ -152,7 +167,9 @@ impl NotifyEvent {
         match self {
             NotifyEvent::UpdateAvailable { container, .. }
             | NotifyEvent::UpdateSucceeded { container, .. }
-            | NotifyEvent::UpdateFailed { container, .. } => container.clone(),
+            | NotifyEvent::UpdateFailed { container, .. }
+            | NotifyEvent::RedeploySkipped { container, .. }
+            | NotifyEvent::RedeployFailed { container, .. } => container.clone(),
             NotifyEvent::RolloutAborted { project, .. } => project.clone(),
             NotifyEvent::StaleImages { images } => images
                 .iter()
@@ -220,6 +237,29 @@ impl NotifyEvent {
                 ),
             ),
             NotifyEvent::StaleImages { images } => stale_text(images),
+            NotifyEvent::RedeploySkipped {
+                container,
+                image,
+                latest_digest,
+                reason,
+            } => (
+                format!("Update not applied: {container}"),
+                format!(
+                    "A newer image is available for {image} ({}). Not applied: {reason}.",
+                    short_digest(latest_digest)
+                ),
+            ),
+            NotifyEvent::RedeployFailed {
+                container,
+                image,
+                reason,
+            } => (
+                format!("Update failed: {container}"),
+                format!(
+                    "Portainer was asked to redeploy {container} for {image}, but {reason}. \
+                     freshdock has read-only Docker access in Portainer mode and did not roll back."
+                ),
+            ),
         };
         RenderedMessage {
             title,
@@ -801,6 +841,38 @@ mod tests {
         assert!(f.title.contains("Update failed"));
         assert!(f.body.contains("health check timed out"));
         assert!(f.body.contains("web-old-1700000000"));
+    }
+
+    /// The two Portainer events map to available and failed, and never claim a rollback.
+    #[test]
+    fn portainer_events_render_with_their_trigger_and_wording() {
+        let skipped = NotifyEvent::RedeploySkipped {
+            container: "web".into(),
+            image: "nginx:latest".into(),
+            latest_digest: DIG.into(),
+            reason: "no Portainer container webhook is enabled for this container".into(),
+        };
+        assert_eq!(skipped.trigger(), Trigger::Available);
+        let r = skipped.render();
+        assert!(r.title.contains("Update not applied: web"), "{}", r.title);
+        assert!(
+            r.body
+                .contains("Not applied: no Portainer container webhook"),
+            "{}",
+            r.body
+        );
+        assert!(!r.body.contains(DIG));
+
+        let failed = NotifyEvent::RedeployFailed {
+            container: "web".into(),
+            image: "nginx:latest".into(),
+            reason: "the container was not replaced within the deploy timeout".into(),
+        };
+        assert_eq!(failed.trigger(), Trigger::Failed);
+        assert_eq!(failed.container(), "web");
+        let r = failed.render();
+        assert!(r.body.contains("did not roll back"), "{}", r.body);
+        assert!(!r.body.contains("rolled back to"), "{}", r.body);
     }
 
     #[test]

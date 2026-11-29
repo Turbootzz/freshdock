@@ -154,7 +154,7 @@ forks, but none combine what matters for a small homelab:
 |---|---|
 | Plain Docker | Primary target. The API version is negotiated per daemon; CI exercises the Docker engine shipped on GitHub's `ubuntu-latest` runners. |
 | Docker Desktop (Linux, macOS, Windows) | Supported. |
-| Portainer (CE and Business) | Supported via the same Docker socket. |
+| Portainer (CE and Business) | Supported via the same Docker socket. [Portainer mode](https://turbootzz.github.io/freshdock/portainer.html) can apply updates through Portainer webhooks with read-only Docker access (git stacks on CE; editor stacks and single containers on BE). |
 | Podman 4+ | Supported via the Docker-compatible socket. |
 | Docker Compose | A project is updated as one unit: one-shot `service_completed_successfully` services are re-run first, the rest follow in `depends_on` order. Compose files are never read or written. |
 | Compose-based UIs (Dockge, Komodo, and similar) | Supported; the compose files themselves are untouched. |

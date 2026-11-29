@@ -19,6 +19,7 @@
 - [Lifecycle hooks](lifecycle-hooks.md)
 - [Registry authentication](registry-auth.md)
 - [Deployment](deployment.md)
+- [Portainer mode](portainer.md)
 
 # Project & development
 
@@ -31,3 +32,4 @@
 - [Network-namespace dependents](manual-tests/network-dependents.md)
 - [Compose rollouts](manual-tests/compose-rollout.md)
 - [SMTP notifications](manual-tests/smtp.md)
+- [Portainer mode](manual-tests/portainer.md)

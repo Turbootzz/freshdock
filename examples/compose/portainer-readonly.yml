@@ -1,0 +1,32 @@
+# Portainer mode: freshdock reads Docker through a filtering proxy that refuses
+# every write, and applies updates by firing Portainer webhooks (git stacks on
+# Portainer CE; editor stacks and single containers need Business Edition).
+# freshdock must reach Portainer: put both on one network or point PORTAINER_URL
+# at it. Set PORTAINER_API_KEY to the API key of a Portainer user with access to
+# the environment (Read-only role on BE). Deploy this as its own stack, apart from
+# the apps freshdock updates: freshdock never fires the webhook of the stack it
+# runs in. See docs/portainer.md.
+# Validate: docker compose -f portainer-readonly.yml config
+services:
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      CONTAINERS: "1" # list and inspect containers
+      IMAGES: "1" # inspect local images to compare digests
+      POST: "0" # refuse every write; VERSION is allowed by default
+    volumes:
+      # :ro only protects the socket file, not the API; the proxy does that.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+  freshdock:
+    image: ghcr.io/turbootzz/freshdock:latest
+    command: ["run"]
+    depends_on:
+      - socket-proxy
+    environment:
+      DOCKER_HOST: "tcp://socket-proxy:2375"
+      FRESHDOCK_PORTAINER_URL: "${PORTAINER_URL:-http://portainer:9000}"
+      FRESHDOCK_PORTAINER_API_KEY: "${PORTAINER_API_KEY:-}"
+      FRESHDOCK_PORTAINER_ENDPOINT_ID: "${PORTAINER_ENDPOINT_ID:-1}"
+    restart: unless-stopped

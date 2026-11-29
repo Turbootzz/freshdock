@@ -17,6 +17,8 @@ reference page with the full story.
 - [My app updated but its database migration didn't run](#my-app-updated-but-its-database-migration-didnt-run)
 - [A compose rollout aborted](#a-compose-rollout-aborted)
 - [I expected a stale image alert and got none](#i-expected-a-stale-image-alert-and-got-none)
+- [Portainer mode: update skipped, no webhook](#portainer-mode-update-skipped-no-webhook)
+- [Portainer mode: the webhook fires but the container is not updated](#portainer-mode-the-webhook-fires-but-the-container-is-not-updated)
 - [Where are the logs?](#where-are-the-logs)
 
 ---
@@ -167,6 +169,9 @@ A socket mounted `:ro` is enough for `check` and `watch`, but an updating mode
 (`live` / `nightly` / `weekly` / `monthly`) has to stop, create, and start
 containers, which needs a writable socket mount (drop the `:ro`).
 
+With Portainer, [Portainer mode](portainer.md) applies updates through Portainer
+webhooks instead, so the socket can stay read-only.
+
 See [Deployment: socket read-only vs writable](deployment.md#socket-read-only-vs-writable).
 
 ## A sidecar on `network_mode: container:X` lost its network
@@ -292,6 +297,44 @@ If the log line is there but no message arrived, check the target's `triggers`: 
 list without `"stale"` does not receive it.
 
 See [Scheduling: stale image alerts](scheduling.md#stale-image-alerts).
+
+## Portainer mode: update skipped, no webhook
+
+The log says `update available but not applied` with
+`no Portainer webhook found`, and an `available` notification names the same reason.
+
+| Check | Fix |
+|---|---|
+| Is the stack named like the compose project? | freshdock matches `com.docker.compose.project` to the stack name on the configured `endpoint_id`. |
+| Does the stack have a webhook? | Editor stack: Editor tab, enable Create a stack webhook. Git stack: GitOps updates, mechanism Webhook. |
+| A container outside a stack? | Enable Container webhook in the container details. |
+| Can the API key's user see it? | The user needs access to the stack and the container on that environment. Container webhooks come from Portainer's webhook list, which Portainer CE returns only to administrators; if a read-only key never finds a container webhook, this is the likely cause. |
+| `compose_aware = false`? | Then only container webhooks are looked up. |
+
+Some skips are on purpose: a container with a `freshdock.lifecycle.pre-update`
+hook, a container webhook target with `network_mode: container:` sidecars, and a
+stack that also runs freshdock itself, an opted-out container, a hooked container or
+a container sharing its namespace with one outside the stack, when there is no
+container webhook to use instead. See [Portainer mode](portainer.md#how-a-container-is-matched).
+
+## Portainer mode: the webhook fires but the container is not updated
+
+A `failed` notification follows the webhook. The reason says which case it is:
+
+| Reason | Fix |
+|---|---|
+| accepted but the container was not replaced (enable Force redeployment ...) | Turn on Force redeployment for the git stack; without it the webhook only acts on a new commit. |
+| Portainer ran the deploy, but compose did not recreate the container | Nothing in that service changed, so compose left it alone. Normal for `freshdock recreate` on an up-to-date member. |
+| replaced but still runs the same image | Turn on Re-pull image for the git stack, or check the registry has the new image. |
+| Portainer reported the deploy as failed: ... | Portainer's own message follows; check the stack in Portainer. |
+| Portainer could not be reached during the redeploy | Portainer went down mid-deploy; check the stack and the container by hand. |
+| not replaced within the deploy timeout | A slow pull or a hung deploy. Raise `deploy_timeout`, and check the stack in Portainer. |
+
+The same upstream digest is not fired again; a new image upstream retries.
+
+`still busy (HTTP 409) after 6 attempts` in the log is not notified: another
+deployment was running, or Portainer cannot auto-update the stack (for example, the
+account that created it was removed). The next due cycle tries again.
 
 ## Where are the logs?
 

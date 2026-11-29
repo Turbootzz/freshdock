@@ -25,6 +25,7 @@ the [CLI reference](cli-reference.md).
 - [`[settings]`](#settings)
 - [`[registry.<name>]`](#registryname)
 - [`[notifications.<name>]`](#notificationsname)
+- [`[portainer]`](#portainer)
 - [A complete example](#a-complete-example)
 
 ---
@@ -158,6 +159,10 @@ by `_`.
 | `FRESHDOCK_STALE_REMINDER_DAYS` | `[settings] stale_reminder_days` | Whole number of days between two stale alerts for one container, at least `1`. Default `7`. An invalid value (or `0`) warns and the file value applies. |
 | `FRESHDOCK_CLEANUP` | `[settings] cleanup` | `true`/`false`/`1`/`0`, case-insensitive. An invalid value warns and the file value applies. |
 | `FRESHDOCK_PRUNE_DANGLING` | `[settings] prune_dangling` | Same boolean forms as `FRESHDOCK_CLEANUP`. |
+| `FRESHDOCK_PORTAINER_URL` | `[portainer] url` | Turns on [Portainer mode](portainer.md) together with the next two. Set all three or none; a partial or invalid set is a startup error. |
+| `FRESHDOCK_PORTAINER_API_KEY` | `[portainer] api_key` | API key of a Portainer user with read-only access. Redacted in logs. |
+| `FRESHDOCK_PORTAINER_ENDPOINT_ID` | `[portainer] endpoint_id` | Portainer environment id of the Docker host freshdock watches. |
+| `FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT` | `[portainer] deploy_timeout` | Seconds to wait for one redeploy. Default `600`. An invalid value warns and the file value applies. |
 | `FRESHDOCK_INTERVAL`, `FRESHDOCK_TICK`, `FRESHDOCK_STOP_TIMEOUT` | the `run` flags of the same name | The flag wins over the env var. An invalid value is a startup error (it *is* the flag). See the [CLI reference](cli-reference.md#freshdock-run). |
 | `NO_COLOR` | `--no-color` | Any non-empty value disables colored output. |
 | `RUST_LOG` | log verbosity | e.g. `info`, `freshdock=debug`, `trace`. Default `info`. |
@@ -193,8 +198,8 @@ bot tokens, SMTP passwords, and Gotify app tokens can come from
 Slack URL stays in the file unless the whole target is declared with
 `FRESHDOCK_NOTIFY_<NAME>_URL`.
 
-The file has three top-level tables, all optional: `[settings]`, `[registry.*]`,
-and `[notifications.*]`. A key freshdock does not know is a startup error naming
+The file has four top-level tables, all optional: `[settings]`, `[registry.*]`,
+`[notifications.*]`, and `[portainer]`. A key freshdock does not know is a startup error naming
 the key and its line, so a typo like `watch_al` cannot silently turn a setting
 off. The environment layer is more forgiving: an unrecognised `FRESHDOCK_*`
 variable is a startup warning naming the variable, and freshdock carries on.
@@ -323,6 +328,30 @@ Per-type keys:
 
 All targets also accept `triggers = ["available", "succeeded", "failed", "stale"]`
 (subset allowed).
+
+### `[portainer]`
+
+Opt-in [Portainer mode](portainer.md): updates are applied by Portainer webhooks
+(git stacks on CE, more kinds on BE), so freshdock needs only read-only Docker
+access. Leave the table out for the normal behaviour.
+
+```toml
+[portainer]
+url            = "http://portainer:9000"   # http or https; a path prefix is fine
+api_key        = "ptr_xxx"                 # or FRESHDOCK_PORTAINER_API_KEY
+endpoint_id    = 1                         # Portainer environment id of this host
+deploy_timeout = 600                       # seconds to wait for one redeploy
+```
+
+| Key | Env var | Type | Default | Notes |
+|---|---|---|---|---|
+| `url` | `FRESHDOCK_PORTAINER_URL` | string | none | `http://` or `https://`; no credentials, query or fragment. |
+| `api_key` | `FRESHDOCK_PORTAINER_API_KEY` | string (secret) | none | Sent on API reads only, never to a webhook. |
+| `endpoint_id` | `FRESHDOCK_PORTAINER_ENDPOINT_ID` | integer | none | At least `1`. |
+| `deploy_timeout` | `FRESHDOCK_PORTAINER_DEPLOY_TIMEOUT` | integer (seconds) | `600` | `0` warns and uses the default. An invalid env value warns and the file value applies. |
+
+`url`, `api_key` and `endpoint_id` are set together or not at all; anything in
+between is a startup error rather than a silent fallback to Docker writes.
 
 ---
 

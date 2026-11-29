@@ -11,4 +11,6 @@ pub enum AppError {
     Http(#[from] crate::http::HttpError),
     #[error(transparent)]
     Recreate(#[from] crate::commands::recreate::RecreateError),
+    #[error(transparent)]
+    Redeploy(#[from] crate::portainer::redeploy::RedeployError),
 }
