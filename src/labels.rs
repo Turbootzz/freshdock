@@ -50,7 +50,14 @@ pub struct Policy {
     pub auto_enabled: bool,
     /// Stale-image threshold in days (issue #112); `None` is off.
     pub stale_days: Option<u32>,
+    /// A `freshdock.stale-days` value that did not parse; the check is then off.
+    pub invalid_stale_days: Option<String>,
+    /// `freshdock.notify=false` was set explicitly; an absent label is not an opt-out.
+    pub notify_opted_out: bool,
 }
+
+/// The per-container stale threshold label (issue #112).
+pub const STALE_DAYS_LABEL: &str = "freshdock.stale-days";
 
 /// A single lifecycle hook: a command exec'd inside the container via
 /// `sh -c`, bounded by a timeout.
@@ -119,10 +126,6 @@ pub enum LabelError {
         "invalid value for label `{key}`: `{value}` (expected a whole number of seconds, 0 for no timeout)"
     )]
     InvalidTimeout { key: String, value: String },
-    #[error(
-        "invalid value for label `{key}`: `{value}` (expected a whole number of days, 0 to disable)"
-    )]
-    InvalidDays { key: String, value: String },
 }
 
 pub fn parse_policy(
@@ -151,6 +154,8 @@ pub fn parse_policy(
             hooks: LifecycleHooks::default(),
             auto_enabled: false,
             stale_days: None,
+            invalid_stale_days: None,
+            notify_opted_out: false,
         });
     }
 
@@ -170,6 +175,7 @@ pub fn parse_policy(
         None => defaults.notify_all,
         Some(v) => parse_bool("freshdock.notify", v)?,
     };
+    let notify_opted_out = labels.contains_key("freshdock.notify") && !notify;
 
     let schedule = labels.get("freshdock.schedule").cloned();
 
@@ -195,9 +201,13 @@ pub fn parse_policy(
         )?,
     };
 
-    let stale_days = match labels.get("freshdock.stale-days") {
-        None => defaults.stale_days,
-        Some(v) => parse_days("freshdock.stale-days", v)?,
+    // Alert-only, so a typo turns the check off rather than failing the policy.
+    let (stale_days, invalid_stale_days) = match labels.get(STALE_DAYS_LABEL) {
+        None => (defaults.stale_days, None),
+        Some(v) => match v.trim().parse::<u32>() {
+            Ok(days) => (Some(days).filter(|d| *d > 0), None),
+            Err(_) => (None, Some(v.clone())),
+        },
     };
 
     Ok(Policy {
@@ -209,19 +219,9 @@ pub fn parse_policy(
         hooks,
         auto_enabled,
         stale_days,
+        invalid_stale_days,
+        notify_opted_out,
     })
-}
-
-/// Parse a whole number of days, `0` meaning off.
-fn parse_days(key: &str, value: &str) -> Result<Option<u32>, LabelError> {
-    match value.trim().parse::<u32>() {
-        Ok(0) => Ok(None),
-        Ok(n) => Ok(Some(n)),
-        Err(_) => Err(LabelError::InvalidDays {
-            key: key.to_string(),
-            value: value.to_string(),
-        }),
-    }
 }
 
 /// The timeout labels are validated even when no command is set — a dangling
@@ -1161,18 +1161,52 @@ mod tests {
     }
 
     #[test]
-    fn invalid_stale_days_is_an_error() {
+    fn an_invalid_stale_days_turns_the_check_off_without_failing_the_policy() {
         for bad in ["banana", "-1", "1.5"] {
-            let err = parse_policy(
-                &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", bad)]),
-                PolicyDefaults::default(),
+            let p = parse_policy(
+                &labels(&[
+                    ("freshdock.enable", "true"),
+                    ("freshdock.mode", "live"),
+                    ("freshdock.stale-days", bad),
+                ]),
+                stale_fleet(60),
             )
-            .unwrap_err();
-            assert!(
-                matches!(err, LabelError::InvalidDays { ref key, ref value }
-                    if key == "freshdock.stale-days" && value == bad),
-                "{bad}: {err}"
-            );
+            .unwrap_or_else(|e| panic!("{bad}: an alert-only typo must not fail the policy: {e}"));
+            assert!(p.enabled, "{bad}");
+            assert_eq!(p.mode, Mode::Live, "{bad}: updates are unaffected");
+            assert_eq!(p.stale_days, None, "{bad}: no fallback to the fleet value");
+            assert_eq!(p.invalid_stale_days.as_deref(), Some(bad));
+        }
+    }
+
+    #[test]
+    fn a_valid_stale_days_records_no_invalid_value() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", "30")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(p.invalid_stale_days, None);
+    }
+
+    #[test]
+    fn only_an_explicit_notify_false_is_an_opt_out() {
+        for (pairs, opted_out) in [
+            (&[("freshdock.enable", "true")][..], false),
+            (
+                &[("freshdock.enable", "true"), ("freshdock.notify", "true")][..],
+                false,
+            ),
+            (
+                &[
+                    ("freshdock.enable", "true"),
+                    ("freshdock.notify", " FALSE "),
+                ][..],
+                true,
+            ),
+        ] {
+            let p = parse_policy(&labels(pairs), PolicyDefaults::default()).unwrap();
+            assert_eq!(p.notify_opted_out, opted_out, "{pairs:?}");
         }
     }
 

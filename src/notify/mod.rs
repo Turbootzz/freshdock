@@ -230,6 +230,21 @@ impl NotifyEvent {
     }
 }
 
+/// Most containers one stale digest lists by name.
+const STALE_LINES_MAX: usize = 20;
+
+/// Byte budget for those lines: Discord and Telegram reject a message over 4096 chars.
+const STALE_LINES_BUDGET: usize = 3500;
+
+/// `1 day` or `N days`.
+fn days(n: i64) -> String {
+    if n == 1 {
+        "1 day".to_owned()
+    } else {
+        format!("{n} days")
+    }
+}
+
 /// Title and body for a stale-image digest.
 fn stale_text(images: &[StaleImage]) -> (String, String) {
     let (title, lead, tail) = match images {
@@ -244,12 +259,27 @@ fn stale_text(images: &[StaleImage]) -> (String, String) {
             "Update or replace them, or set freshdock.stale-days=0 on a container to stop these reminders.",
         ),
     };
+    let mut lines = String::new();
+    let mut listed = 0;
+    for i in images.iter().take(STALE_LINES_MAX) {
+        let line = format!(
+            "\n- {}: {}, built {} ({} ago, threshold {})",
+            i.container,
+            i.image,
+            i.built,
+            days(i.age_days),
+            i.threshold_days
+        );
+        if lines.len() + line.len() > STALE_LINES_BUDGET {
+            break;
+        }
+        lines.push_str(&line);
+        listed += 1;
+    }
     let mut body = lead.to_owned();
-    for i in images {
-        body.push_str(&format!(
-            "\n- {}: {}, built {} ({} days ago, threshold {})",
-            i.container, i.image, i.built, i.age_days, i.threshold_days
-        ));
+    body.push_str(&lines);
+    if listed < images.len() {
+        body.push_str(&format!("\n- and {} more", images.len() - listed));
     }
     body.push('\n');
     body.push_str(tail);
@@ -496,6 +526,15 @@ struct Target {
     notifier: Box<dyn Notifier>,
 }
 
+/// What one [`Dispatcher::dispatch`] reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivery {
+    /// Targets subscribed to the event's trigger.
+    pub subscribed: usize,
+    /// Of those, the ones that accepted the message.
+    pub delivered: usize,
+}
+
 /// Holds every configured target. Cheap to clone (shared `Arc`) so it can be
 /// passed by value into the scheduler. An empty dispatcher is a no-op.
 #[derive(Clone)]
@@ -580,26 +619,29 @@ impl Dispatcher {
     /// a successful send logs at INFO (`notification sent`), a failure at WARN,
     /// and an event that no target subscribed to logs at DEBUG — otherwise an
     /// operator can't tell "sent and the receiver dropped it" from "nothing was
-    /// subscribed to this trigger".
-    pub async fn dispatch(&self, event: &NotifyEvent) {
+    /// subscribed to this trigger". The returned [`Delivery`] may be ignored.
+    pub async fn dispatch(&self, event: &NotifyEvent) -> Delivery {
+        let mut delivery = Delivery::default();
         if self.targets.is_empty() {
-            return;
+            return delivery;
         }
         let trigger = event.trigger();
         let msg = event.render();
-        let mut delivered = 0usize;
         for target in self.targets.iter() {
             if !target.triggers.contains(&trigger) {
                 continue;
             }
-            delivered += 1;
+            delivery.subscribed += 1;
             match target.notifier.send(&msg).await {
-                Ok(()) => info!(
-                    target = %target.notifier.name(),
-                    trigger = %trigger.as_str(),
-                    container = %msg.container,
-                    "notification sent"
-                ),
+                Ok(()) => {
+                    delivery.delivered += 1;
+                    info!(
+                        target = %target.notifier.name(),
+                        trigger = %trigger.as_str(),
+                        container = %msg.container,
+                        "notification sent"
+                    )
+                }
                 Err(e) => warn!(
                     target = %target.notifier.name(),
                     error = %e,
@@ -607,13 +649,14 @@ impl Dispatcher {
                 ),
             }
         }
-        if delivered == 0 {
+        if delivery.subscribed == 0 {
             debug!(
                 trigger = %trigger.as_str(),
                 container = %msg.container,
                 "no notification target subscribes to this trigger"
             );
         }
+        delivery
     }
 }
 
@@ -833,6 +876,81 @@ mod tests {
         assert_eq!(lines.len(), 3, "{}", r.body);
         assert!(lines[0].starts_with("- api: app:2"), "{}", r.body);
         assert!(lines[2].starts_with("- web: nginx:1.19"), "{}", r.body);
+    }
+
+    #[test]
+    fn a_one_day_old_image_reads_as_one_day() {
+        let image = StaleImage {
+            age_days: 1,
+            threshold_days: 1,
+            ..stale_image("web", "nginx:1.19")
+        };
+        let r = NotifyEvent::StaleImages {
+            images: vec![image],
+        }
+        .render();
+        assert!(r.body.contains("(1 day ago, threshold 1)"), "{}", r.body);
+    }
+
+    /// `n` stale images whose names and references are `width` characters long.
+    fn many_stale_images(n: usize, width: usize) -> Vec<StaleImage> {
+        (0..n)
+            .map(|i| {
+                let name = format!("{i:02}-{}", "c".repeat(width));
+                let image = format!("registry.example.com/{}:{i}", "i".repeat(width));
+                stale_image(&name, &image)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_large_stale_digest_fits_one_chat_message_and_counts_the_rest() {
+        // Short names hit the line cap; long ones hit the byte budget first.
+        for (width, capped_by_lines) in [(10, true), (120, false)] {
+            let r = NotifyEvent::StaleImages {
+                images: many_stale_images(60, width),
+            }
+            .render();
+            assert_eq!(r.title, "Stale images: 60 containers");
+            let telegram = format!("{}\n\n{}", r.title, r.body);
+            assert!(telegram.chars().count() < 4096, "width {width}");
+
+            let listed = r
+                .body
+                .lines()
+                .filter(|l| l.starts_with("- ") && !l.starts_with("- and "))
+                .count();
+            assert_eq!(listed == STALE_LINES_MAX, capped_by_lines, "width {width}");
+            assert!(
+                r.body.contains(&format!("\n- and {} more\n", 60 - listed)),
+                "width {width}: {}",
+                r.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_how_many_subscribed_targets_accepted() {
+        let (boom, _) = RecordingNotifier::failing("boom");
+        let (ok, _, _) = RecordingNotifier::new("ok");
+        let (other, _, other_calls) = RecordingNotifier::new("other");
+        let d = Dispatcher::from_targets(vec![
+            target(Trigger::all(), boom),
+            target(Trigger::all(), ok),
+            target([Trigger::Failed].into_iter().collect(), other),
+        ]);
+        assert_eq!(
+            d.dispatch(&succeeded()).await,
+            Delivery {
+                subscribed: 2,
+                delivered: 1
+            }
+        );
+        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            Dispatcher::noop().dispatch(&succeeded()).await,
+            Delivery::default()
+        );
     }
 
     #[tokio::test]

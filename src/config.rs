@@ -251,10 +251,10 @@ where
                 ),
             },
             "FRESHDOCK_STALE_REMINDER_DAYS" => match value.trim().parse::<u32>() {
-                Ok(days) => settings.stale_reminder_days = Some(days),
-                Err(_) => warn!(
+                Ok(days) if days > 0 => settings.stale_reminder_days = Some(days),
+                _ => warn!(
                     value = %value,
-                    "ignoring invalid FRESHDOCK_STALE_REMINDER_DAYS (expected a whole number of days)"
+                    "ignoring invalid FRESHDOCK_STALE_REMINDER_DAYS (expected a whole number of days, at least 1)"
                 ),
             },
             _ => {}
@@ -2960,6 +2960,14 @@ mod tests {
         let cfg = Config::from_toml("[settings]\nstale_days = 60\n").unwrap();
         let resolved = resolve_settings(cfg.settings, env(&[("FRESHDOCK_STALE_DAYS", "0")]));
         assert_eq!(resolved.stale_days, None, "env 0 turns a file value off");
+    }
+
+    #[test]
+    fn a_zero_env_reminder_keeps_the_file_value() {
+        let cfg = Config::from_toml("[settings]\nstale_reminder_days = 14\n").unwrap();
+        let resolved =
+            resolve_settings(cfg.settings, env(&[("FRESHDOCK_STALE_REMINDER_DAYS", "0")]));
+        assert_eq!(resolved.stale_reminder_days, 14);
     }
 
     #[test]

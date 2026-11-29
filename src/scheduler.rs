@@ -184,7 +184,7 @@ where
                 }
                 run_tick(docker, registry, cfg, clock, &now_provider, &mut states, &mut warned, &mut failed, &tick_shutdown, dispatcher, settings).await;
                 if !*tick_shutdown.borrow() {
-                    stale_pass(docker, now_provider(), settings, &mut stale_state, dispatcher).await;
+                    stale_pass(docker, now_provider(), settings, cfg.own_id_prefix.as_deref(), &mut stale_state, dispatcher).await;
                 }
             }
             res = shutdown.changed() => {
@@ -204,11 +204,17 @@ async fn stale_pass<D: DockerCheck + Sync>(
     docker: &D,
     now: DateTime<Local>,
     settings: ResolvedSettings,
+    own_id_prefix: Option<&str>,
     state: &mut StaleState,
     dispatcher: &Dispatcher,
 ) {
-    if let Some(event) = stale::sweep(docker, now, settings, state).await {
-        dispatcher.dispatch(&event).await;
+    let Some(digest) = stale::sweep(docker, now, settings, own_id_prefix, state).await else {
+        return;
+    };
+    let delivery = dispatcher.dispatch(&digest.event).await;
+    // Unrouted counts as reported (log-only); a total failure retries next sweep.
+    if delivery.subscribed == 0 || delivery.delivered > 0 {
+        state.mark_reported(&digest.containers, now);
     }
 }
 
@@ -889,6 +895,8 @@ mod tests {
             hooks: crate::labels::LifecycleHooks::default(),
             auto_enabled: false,
             stale_days: None,
+            invalid_stale_days: None,
+            notify_opted_out: false,
         }
     }
 
@@ -2508,6 +2516,23 @@ mod tests {
         )
     }
 
+    /// A dispatcher with one webhook target aimed at `uri`, subscribed to `triggers`.
+    fn webhook_dispatcher_for(uri: String, triggers: &[&str]) -> Dispatcher {
+        use crate::config::{NotificationConfig, NotificationTarget, Secret};
+        let mut targets = std::collections::HashMap::new();
+        targets.insert(
+            "hook".to_string(),
+            NotificationTarget::Webhook {
+                url: Secret::new(uri),
+                triggers: Some(triggers.iter().map(|t| (*t).to_owned()).collect()),
+            },
+        );
+        Dispatcher::from_config(
+            NotificationConfig { targets },
+            crate::http::client().expect("http client"),
+        )
+    }
+
     fn notifying_container(mode: &str, notify: bool) -> Vec<ContainerSummary> {
         vec![summary(
             "web",
@@ -3276,5 +3301,102 @@ mod tests {
             [NEW_ID],
             "the sweep judged the new image, not the old one"
         );
+    }
+
+    /// A mock webhook that answers every POST with `status`, expecting `times` calls.
+    async fn stale_hook(status: u16, times: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .and(body_partial_json(json!({"event": "stale"})))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(times)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// One stale pass over `node` at `hours` after [`now`].
+    async fn stale_pass_at(
+        node: &FakeNode,
+        hours: i64,
+        state: &mut StaleState,
+        dispatcher: &Dispatcher,
+    ) {
+        let at = now() + TimeDelta::hours(hours);
+        stale_pass(node, at, stale_settings(), None, state, dispatcher).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_stale_delivery_is_retried_and_a_delivered_one_is_not() {
+        let down = stale_hook(500, 1).await;
+        let up = stale_hook(204, 1).await;
+        let node = FakeNode::new(stale_web(OLD_ID, "watch"), DIG_A)
+            .with_created(OLD_ID, days_before_now(90));
+        let mut state = StaleState::default();
+
+        stale_pass_at(&node, 0, &mut state, &webhook_dispatcher(down.uri())).await;
+        let up_dispatcher = webhook_dispatcher(up.uri());
+        stale_pass_at(&node, 1, &mut state, &up_dispatcher).await;
+        stale_pass_at(&node, 2, &mut state, &up_dispatcher).await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_digest_no_target_subscribes_to_counts_as_reported() {
+        let unrouted = stale_hook(204, 0).await;
+        let later = stale_hook(204, 0).await;
+        let node = FakeNode::new(stale_web(OLD_ID, "watch"), DIG_A)
+            .with_created(OLD_ID, days_before_now(90));
+        let mut state = StaleState::default();
+
+        let failures_only = webhook_dispatcher_for(unrouted.uri(), &["failed"]);
+        stale_pass_at(&node, 0, &mut state, &failures_only).await;
+        stale_pass_at(&node, 1, &mut state, &webhook_dispatcher(later.uri())).await;
+    }
+
+    #[tokio::test]
+    async fn an_invalid_stale_label_never_blocks_an_update_and_warns_once() {
+        let labels = &[
+            ("freshdock.enable", "true"),
+            ("freshdock.mode", "live"),
+            ("freshdock.stale-days", "sixty"),
+        ];
+        let node = FakeNode::new(vec![summary("web", "alpine:3.19", labels)], DIG_A);
+        one_tick(&node, &FakeRegistry::new(DIG_B)).await;
+        assert_eq!(node.creates(), 1, "the update still runs");
+
+        let mut state = StaleState::default();
+        let out = capture_logs(async {
+            for hours in [0, 1, 2] {
+                stale_pass_at(&node, hours, &mut state, &Dispatcher::noop()).await;
+            }
+        })
+        .await;
+        assert_eq!(out.matches("freshdock.stale-days").count(), 1, "{out}");
+        assert!(out.contains("sixty"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_stale_listing_only_warns_when_a_fleet_threshold_is_set() {
+        let node = FakeNode::failing();
+        for (stale_days, warns) in [(None, false), (Some(60), true)] {
+            let settings = ResolvedSettings {
+                stale_days,
+                ..Default::default()
+            };
+            let out = capture_logs(async {
+                let mut state = StaleState::default();
+                stale_pass(
+                    &node,
+                    now(),
+                    settings,
+                    None,
+                    &mut state,
+                    &Dispatcher::noop(),
+                )
+                .await;
+            })
+            .await;
+            assert_eq!(out.contains("stale: list_running failed"), warns, "{out}");
+        }
     }
 }

@@ -118,11 +118,11 @@ same old image for months.
 |---|---|
 | Turn it on | `FRESHDOCK_STALE_DAYS=60` or `[settings] stale_days = 60`. Unset or `0` is off. |
 | What is measured | The build date (`Created`) of the image the container runs, read from the local daemon. Nothing is fetched from a registry. |
-| Who is checked | Every enabled container whose mode is not `off`: `live`, `watch`, the calendar modes, and digest-pinned containers alike. |
-| Per container | `freshdock.stale-days=<days>` overrides the fleet threshold, or turns the check on for that container alone. `freshdock.stale-days=0` excludes it. |
+| Who is checked | Every enabled container whose mode is not `off`: `live`, `watch`, the calendar modes, and digest-pinned containers alike. Under `watch_all`, freshdock's own container is skipped unless labelled explicitly. |
+| Per container | `freshdock.stale-days=<days>` overrides the fleet threshold, or turns the check on for that container alone. `freshdock.stale-days=0` or `freshdock.notify=false` excludes it. An invalid value turns the check off for that container and logs one warning; updates are unaffected. |
 | Cadence | At most one sweep an hour, right after a scheduler tick, so a container updated in that tick is judged on its new image. |
-| Message | One [`stale`](notifications.md#stale-image-alerts) notification per sweep, listing every container due a reminder. No `freshdock.notify` label is needed. |
-| Reminders | At most once every `stale_reminder_days` per container (default 7, `FRESHDOCK_STALE_REMINDER_DAYS`). Moving the container to a newer image clears it. |
+| Message | One [`stale`](notifications.md#stale-image-alerts) notification per sweep for every container due a reminder, listing the first 20. `freshdock.notify=true` is not needed. |
+| Reminders | At most once every `stale_reminder_days` per container (default 7, `FRESHDOCK_STALE_REMINDER_DAYS`). A message no target accepted is retried at the next sweep. Once the container runs an image younger than its threshold, the reminder is cleared, so it is reported at once if it goes stale again. |
 | Restarts | Reminder state is in memory, so a restarted daemon sends the current list once more. |
 | Skipped | An image with no build date, or one dated before 2013 (reproducible builds often stamp 1970 or 1980). |
 

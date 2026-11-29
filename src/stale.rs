@@ -11,9 +11,10 @@ use crate::docker::check::DockerCheck;
 use crate::docker::container_name;
 use crate::docker::rename::is_archive_name;
 use crate::format::short_digest;
-use crate::labels::{self, Mode};
+use crate::labels::{self, Mode, STALE_DAYS_LABEL};
 use crate::notify::{NotifyEvent, StaleImage};
 use crate::probe::is_image_id;
+use crate::selfid;
 
 const SWEEP_EVERY: TimeDelta = TimeDelta::hours(1);
 
@@ -26,6 +27,25 @@ pub struct StaleState {
     next_sweep: Option<DateTime<Local>>,
     /// Container name to the time it was last reported.
     alerted: HashMap<String, DateTime<Local>>,
+    /// Containers already warned about an invalid `freshdock.stale-days`.
+    warned: HashSet<String>,
+}
+
+impl StaleState {
+    /// Record `containers` as reported at `now`, starting their reminder interval.
+    pub fn mark_reported(&mut self, containers: &[String], now: DateTime<Local>) {
+        for name in containers {
+            self.alerted.insert(name.clone(), now);
+        }
+    }
+}
+
+/// A digest the sweep found; the caller marks it reported once it was delivered.
+#[derive(Debug, Clone)]
+pub struct StaleDigest {
+    pub event: NotifyEvent,
+    /// The containers in `event`, for [`StaleState::mark_reported`].
+    pub containers: Vec<String>,
 }
 
 /// One in-scope container with a threshold and a known image id.
@@ -75,8 +95,9 @@ pub async fn sweep<D: DockerCheck + Sync>(
     docker: &D,
     now: DateTime<Local>,
     settings: ResolvedSettings,
+    own_id_prefix: Option<&str>,
     state: &mut StaleState,
-) -> Option<NotifyEvent> {
+) -> Option<StaleDigest> {
     if state.next_sweep.is_some_and(|next| now < next) {
         return None;
     }
@@ -84,14 +105,20 @@ pub async fn sweep<D: DockerCheck + Sync>(
 
     let containers = match docker.list_running().await {
         Ok(c) => c,
-        Err(e) => {
+        // Label-only opt-in stays quiet: most daemons never configured this.
+        Err(e) if settings.stale_days.is_some() => {
             warn!(error = %e, "stale: list_running failed; trying again next hour");
+            return None;
+        }
+        Err(e) => {
+            debug!(error = %e, "stale: list_running failed; trying again next hour");
             return None;
         }
     };
 
     let empty = HashMap::new();
     let mut seen = HashSet::new();
+    let mut invalid = HashSet::new();
     let mut candidates = Vec::new();
     for c in &containers {
         let name = container_name(c);
@@ -107,7 +134,24 @@ pub async fn sweep<D: DockerCheck + Sync>(
         if !policy.enabled || policy.mode == Mode::Off {
             continue;
         }
+        if policy.auto_enabled && selfid::is_own_container(own_id_prefix, c.id.as_deref()) {
+            continue;
+        }
         seen.insert(name.clone());
+        if let Some(bad) = &policy.invalid_stale_days {
+            if state.warned.insert(name.clone()) {
+                warn!(
+                    container = %name,
+                    label = STALE_DAYS_LABEL,
+                    value = %bad,
+                    "stale: invalid label (expected a whole number of days, 0 to disable); stale check off for this container"
+                );
+            }
+            invalid.insert(name.clone());
+        }
+        if policy.notify_opted_out {
+            continue;
+        }
         if let (Some(threshold), Some(image_id)) = (policy.stale_days, c.image_id.as_deref()) {
             let shown = c.image.as_deref().unwrap_or(image_id);
             let image = if is_image_id(shown) {
@@ -123,6 +167,7 @@ pub async fn sweep<D: DockerCheck + Sync>(
             });
         }
     }
+    state.warned.retain(|name| invalid.contains(name));
 
     let now_utc = now.to_utc();
     let mut ages: HashMap<&str, Option<(NaiveDate, i64)>> = HashMap::new();
@@ -172,7 +217,6 @@ pub async fn sweep<D: DockerCheck + Sync>(
         return None;
     }
     for s in &due {
-        state.alerted.insert(s.container.clone(), now);
         warn!(
             container = %s.container,
             image = %s.image,
@@ -181,7 +225,10 @@ pub async fn sweep<D: DockerCheck + Sync>(
             "stale: running image is older than its threshold"
         );
     }
-    Some(NotifyEvent::StaleImages { images: due })
+    Some(StaleDigest {
+        containers: due.iter().map(|s| s.container.clone()).collect(),
+        event: NotifyEvent::StaleImages { images: due },
+    })
 }
 
 #[cfg(test)]
@@ -309,24 +356,36 @@ mod tests {
         }
     }
 
-    /// The container names a sweep reported, or `None` when it sent nothing.
+    /// Sweep at `at`, mark any digest delivered, and return its container names.
     async fn reported(
         docker: &FakeDocker,
         at: DateTime<Local>,
         settings: ResolvedSettings,
         state: &mut StaleState,
     ) -> Option<Vec<String>> {
-        match sweep(docker, at, settings, state).await? {
-            NotifyEvent::StaleImages { images } => {
-                Some(images.into_iter().map(|i| i.container).collect())
-            }
-            other => panic!("unexpected event {other:?}"),
-        }
+        let digest = sweep(docker, at, settings, None, state).await?;
+        state.mark_reported(&digest.containers, at);
+        Some(digest.containers)
     }
 
     /// Run one sweep on fresh state at [`now`].
     async fn first_sweep(docker: &FakeDocker, settings: ResolvedSettings) -> Option<Vec<String>> {
         reported(docker, now(), settings, &mut StaleState::default()).await
+    }
+
+    /// The images one sweep on fresh state reports; panics when it reports none.
+    async fn first_images(docker: &FakeDocker, settings: ResolvedSettings) -> Vec<StaleImage> {
+        let digest = sweep(docker, now(), settings, None, &mut StaleState::default())
+            .await
+            .expect("a stale digest");
+        match digest.event {
+            NotifyEvent::StaleImages { images } => {
+                let names: Vec<&str> = images.iter().map(|i| i.container.as_str()).collect();
+                assert_eq!(names, digest.containers, "names match the event");
+                images
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
     }
 
     #[test]
@@ -361,18 +420,8 @@ mod tests {
     async fn sweep_reports_a_container_past_the_threshold() {
         let docker = FakeDocker::new(vec![running("web", IMG_A, ENABLED)])
             .with_created(IMG_A, built_days_ago(90));
-        let event = sweep(
-            &docker,
-            now(),
-            settings(Some(60)),
-            &mut StaleState::default(),
-        )
-        .await;
-        let Some(NotifyEvent::StaleImages { images }) = event else {
-            panic!("expected a stale digest, got {event:?}");
-        };
         assert_eq!(
-            images,
+            first_images(&docker, settings(Some(60))).await,
             vec![StaleImage {
                 container: "web".into(),
                 image: "nginx:1.19".into(),
@@ -433,11 +482,6 @@ mod tests {
                 IMG_A,
                 &[("freshdock.enable", "true"), ("freshdock.mode", "off")],
             ),
-            running(
-                "broken",
-                IMG_A,
-                &[("freshdock.enable", "true"), ("freshdock.stale-days", "x")],
-            ),
         ])
         .with_created(IMG_A, built_days_ago(900));
         assert_eq!(first_sweep(&docker, settings(Some(60))).await, None);
@@ -493,17 +537,123 @@ mod tests {
         let mut summary = running("web", IMG_A, ENABLED);
         summary.image = Some(IMG_A.to_owned());
         let docker = FakeDocker::new(vec![summary]).with_created(IMG_A, built_days_ago(90));
-        let event = sweep(
+        let images = first_images(&docker, settings(Some(60))).await;
+        assert_eq!(images[0].image, short_digest(IMG_A));
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_digest_is_offered_again_at_the_next_sweep() {
+        let docker = FakeDocker::new(vec![running("web", IMG_A, ENABLED)])
+            .with_created(IMG_A, built_days_ago(90));
+        let mut state = StaleState::default();
+        let first = sweep(&docker, now(), settings(Some(60)), None, &mut state).await;
+        assert!(first.is_some());
+
+        let at = now() + TimeDelta::hours(1);
+        let retry = sweep(&docker, at, settings(Some(60)), None, &mut state)
+            .await
+            .expect("nothing was marked reported, so it is due again");
+        assert_eq!(retry.containers, ["web"]);
+
+        state.mark_reported(&retry.containers, at);
+        let at = now() + TimeDelta::hours(2);
+        assert!(
+            sweep(&docker, at, settings(Some(60)), None, &mut state)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_label_turns_the_check_off_and_is_warned_about_once() {
+        let bad = &[("freshdock.enable", "true"), ("freshdock.stale-days", "6O")];
+        let docker = FakeDocker::new(vec![running("web", IMG_A, bad)])
+            .with_created(IMG_A, built_days_ago(900));
+        let mut state = StaleState::default();
+        for hours in [0, 1] {
+            let at = now() + TimeDelta::hours(hours);
+            assert_eq!(
+                reported(&docker, at, settings(Some(60)), &mut state).await,
+                None,
+                "no fallback to the fleet threshold"
+            );
+            assert!(state.warned.contains("web"), "{hours}h");
+        }
+        assert_eq!(docker.inspects(), 0);
+
+        docker.set_containers(vec![running("web", IMG_A, ENABLED)]);
+        reported(
+            &docker,
+            now() + TimeDelta::hours(2),
+            settings(Some(60)),
+            &mut state,
+        )
+        .await;
+        assert!(
+            state.warned.is_empty(),
+            "a fixed label may warn again later"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_all_never_reports_freshdocks_own_container() {
+        const OWN_ID: &str = "abc123def4567890abc123def4567890abc123def4567890abc123def4567890";
+        let own = |labels: &[(&str, &str)]| ContainerSummary {
+            id: Some(OWN_ID.to_owned()),
+            ..running("freshdock", IMG_A, labels)
+        };
+        let watch_all = ResolvedSettings {
+            watch_all: true,
+            ..settings(Some(60))
+        };
+        let docker = FakeDocker::new(vec![own(&[])]).with_created(IMG_A, built_days_ago(90));
+        let digest = sweep(
             &docker,
             now(),
-            settings(Some(60)),
+            watch_all,
+            Some("abc123def456"),
             &mut StaleState::default(),
         )
         .await;
-        let Some(NotifyEvent::StaleImages { images }) = event else {
-            panic!("expected a stale digest, got {event:?}");
-        };
-        assert_eq!(images[0].image, short_digest(IMG_A));
+        assert!(digest.is_none(), "{digest:?}");
+
+        docker.set_containers(vec![own(ENABLED)]);
+        let digest = sweep(
+            &docker,
+            now(),
+            watch_all,
+            Some("abc123def456"),
+            &mut StaleState::default(),
+        )
+        .await;
+        assert_eq!(
+            digest.map(|d| d.containers),
+            Some(vec!["freshdock".to_owned()]),
+            "an explicit label is still honoured"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_notify_false_keeps_a_container_out_of_stale_digests() {
+        let docker = FakeDocker::new(vec![
+            running(
+                "quiet",
+                IMG_A,
+                &[("freshdock.enable", "true"), ("freshdock.notify", "false")],
+            ),
+            running(
+                "loud",
+                IMG_A,
+                &[("freshdock.enable", "true"), ("freshdock.notify", "true")],
+            ),
+            running("plain", IMG_A, ENABLED),
+        ])
+        .with_created(IMG_A, built_days_ago(90));
+        assert_eq!(
+            first_sweep(&docker, settings(Some(60))).await,
+            Some(vec!["loud".to_owned(), "plain".to_owned()]),
+            "an absent notify label is still included"
+        );
     }
 
     #[tokio::test]
