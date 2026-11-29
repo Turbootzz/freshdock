@@ -17,6 +17,7 @@ impl super::Docker {
     pub async fn inspect_local_image(&self, image: &str) -> Result<LocalImage, DockerError> {
         let resp = self.client.inspect_image(image).await?;
         Ok(LocalImage {
+            source_unknown: false,
             id: resp.id,
             repo_digests: resp.repo_digests.unwrap_or_default(),
         })
@@ -30,7 +31,7 @@ impl super::Docker {
 }
 
 /// Parse the daemon's RFC 3339 `Created` field; missing or malformed is `None`.
-fn parse_created(raw: Option<&str>) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_created(raw: Option<&str>) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw?.trim())
         .ok()
         .map(|t| t.with_timezone(&Utc))

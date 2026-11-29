@@ -12,10 +12,13 @@ reference page with the full story.
 - [My container doesn't appear in `check` at all](#my-container-doesnt-appear-in-check-at-all)
 - [`check` reports an update that never goes away](#check-reports-an-update-that-never-goes-away)
 - [A container is reported as `pinned (no check)`](#a-container-is-reported-as-pinned-no-check)
+- [A container is reported as `local build (no check)`](#a-container-is-reported-as-local-build-no-check)
 - [Updates fail with a read-only socket](#updates-fail-with-a-read-only-socket)
 - [A sidecar on `network_mode: container:X` lost its network](#a-sidecar-on-network_mode-containerx-lost-its-network)
 - [My app updated but its database migration didn't run](#my-app-updated-but-its-database-migration-didnt-run)
 - [A compose rollout aborted](#a-compose-rollout-aborted)
+- [nerdctl: `could not reach containerd`](#nerdctl-could-not-reach-containerd)
+- [nerdctl: an update was refused](#nerdctl-an-update-was-refused)
 - [I expected a stale image alert and got none](#i-expected-a-stale-image-alert-and-got-none)
 - [Portainer mode: update skipped, no webhook](#portainer-mode-update-skipped-no-webhook)
 - [Portainer mode: the webhook fires but the container is not updated](#portainer-mode-the-webhook-fires-but-the-container-is-not-updated)
@@ -163,6 +166,19 @@ and any sidecar an earlier release repaired. Put it back on a tag with
 
 See [Configuration: pinned images](configuration.md#labels).
 
+## A container is reported as `local build (no check)`
+
+Its image has no digest from a registry: you built it (`docker build`,
+`nerdctl build`), committed it or loaded it from a file. There is nothing upstream
+to compare it with, so freshdock never updates it and doesn't ask the registry
+(which would deny a repository that doesn't exist, as if it needed credentials).
+Rebuild and recreate it yourself.
+
+An image that did come from a registry shows this if it was only ever loaded or
+retagged under another name: pull it once by its own name. On nerdctl, freshdock
+reads where an image came from with `ctr`; see
+[Deployment: nerdctl](deployment.md#with-nerdctl-containerd).
+
 ## Updates fail with a read-only socket
 
 A socket mounted `:ro` is enough for `check` and `watch`, but an updating mode
@@ -279,6 +295,115 @@ already ran and may have applied part of its work, so restoring the previous
 container object would change nothing about your database while throwing the
 evidence away. See [when a one-shot fails](compose.md#when-a-one-shot-fails).
 
+## nerdctl: `could not reach containerd`
+
+```
+WARN freshdock::nerdctl: freshdock is not running as root; rootful nerdctl needs root, and rootless nerdctl is not supported yet uid=1000
+Error: container runtime error: nerdctl could not reach containerd. freshdock supports rootful nerdctl only: run it as root, on the host where containerd runs
+```
+
+freshdock ran `nerdctl version` and nerdctl reported no containerd. With rootful
+nerdctl that almost always means freshdock is not running as root: the containerd
+socket is readable by root only. Run it as root (the systemd unit in
+[Deployment](deployment.md#with-nerdctl-containerd) does). Rootless nerdctl, where
+each user has their own containerd, is not supported yet.
+
+`could not run nerdctl: No such file or directory` means the binary is not on the
+service's `PATH`; set `FRESHDOCK_NERDCTL_PATH`. A connected start logs:
+
+```
+INFO freshdock::nerdctl: connected to containerd through nerdctl nerdctl=v2.3.4 containerd=v2.3.2 namespace=default
+```
+
+If that line names the wrong namespace, and `check` lists none of your containers,
+set `FRESHDOCK_CONTAINERD_NAMESPACE` to the one you use with `nerdctl --namespace`.
+
+```
+WARN freshdock::nerdctl: cannot run containerd's ctr, so freshdock cannot tell pulled images from local builds; it will report containers but update none. Install ctr next to nerdctl or on PATH, then restart freshdock
+```
+
+Until it can run `ctr`, `freshdock check` shows every container as
+`source unknown (see log)`, and the daemon updates none of them. It warns once
+for each explicitly labelled container (`no local digest to compare against`),
+not on every poll.
+
+freshdock looks for `ctr` in the directory of `FRESHDOCK_NERDCTL_PATH`, then on
+`PATH`. If containerd listens somewhere other than
+`/run/containerd/containerd.sock` (an `address` in `nerdctl.toml`), set
+`CONTAINERD_ADDRESS` for the service so `ctr` finds it too.
+
+The daemon checks for `ctr` only when it starts, so after installing `ctr` or
+fixing its connection, restart it (`systemctl restart freshdock`). Until then it
+keeps updating nothing, and the warning above is gone from the next start's log
+once `ctr` works.
+
+## nerdctl: an update was refused
+
+```
+Error: not supported: web has settings freshdock can't reproduce with nerdctl, so it was not updated: label nerdctl/ip
+Error: not supported: web has settings nerdctl does not report, so freshdock can't carry them over and it was not updated. The rebuilt container would differ at: Spec.process.user.additionalGids ...
+```
+
+On nerdctl, freshdock rebuilds a container's `nerdctl create` flags from what
+nerdctl reports, then tries them on a throwaway copy before stopping anything. If
+the copy would differ from the original, the update is refused and the container
+keeps running untouched; the message names what could not be carried over. The
+first form names a setting freshdock knows it can't reproduce, the second a field
+where the throwaway copy came out different.
+
+Common causes: a static `--ip`, an explicit `--group-add`, `--userns-remap`, an
+environment variable with a multi-line value or trailing whitespace, or a
+container created with different nerdctl global flags.
+
+The same refusal can name another container:
+
+```
+Error: not supported: vpn shares its network namespace with app, which would have to be re-created after the update but has settings freshdock can't reproduce with nerdctl, so vpn was not updated: environment variable CERT has a multi-line value
+```
+
+Updating `vpn` would leave `app` on a dead network namespace, and re-creating
+`app` to fix that would fail, so `vpn` is left alone too. Fix the setting on
+`app`, or opt `app` out with `freshdock.enable=false` (it then keeps a dead
+namespace after `vpn`'s update until you restart it).
+
+A refused update also happens when published ports can't be read: the
+container is not running when freshdock looks, and neither nerdctl's
+`network-config.json` nor the `nerdctl/ports` label of an older container
+lists them. It is tried again on the next pass.
+
+```
+Error: not supported: freshdock could not tell which image web runs, or could not read the config of the image it runs, so it can't tell the image's own settings from the container's ...
+```
+
+freshdock leaves the image's own settings (its `ENV`, labels, command and so
+on) to the new image, which needs the old image's config, read with `ctr`. It
+can't be read when `ctr` doesn't work (see
+[above](#nerdctl-could-not-reach-containerd)), or when containerd was too busy
+to answer; the update is tried again on the next pass.
+
+It also happens when the container's tag moved before freshdock first saw it,
+and the image the container really runs has no name left. The log then says,
+once:
+
+```
+WARN freshdock::nerdctl: the container runs an image its tag no longer names, and freshdock can't tell which ...
+```
+
+Re-create the container from its tag to put it back on its tag's image. The
+container keeps running untouched until then.
+
+A container an earlier freshdock updated may still carry the old image's
+values from before this was fixed (an old version number in its environment,
+say). They now count as the container's own and stay. Re-create the container
+once by hand to clear them: `nerdctl stop` and `nerdctl rm` it, then
+`nerdctl compose up -d` (or `nerdctl run` it again). Stop and remove it first:
+containerd restarts a container compose replaces, and `up` then fails on a
+name or port conflict.
+
+Recreate the container by
+hand without that setting, or keep it in `watch` mode so freshdock only reports
+updates. See [Deployment: with nerdctl](deployment.md#what-is-different-on-nerdctl).
+
 ## I expected a stale image alert and got none
 
 Every reported container logs `stale: running image is older than its threshold` at
@@ -290,7 +415,7 @@ Every reported container logs `stale: running image is older than its threshold`
 | Mode `off`, or not enabled | Neither is checked. To audit without updating, set `freshdock.mode=watch`, plus `freshdock.enable=true` on a container that is not enabled yet (unless `watch_all` is on). |
 | `freshdock.stale-days=0` or `freshdock.notify=false` | Either label excludes the container. |
 | Invalid `freshdock.stale-days` | The check is off for that container; a warning naming the label and value is logged once. |
-| No usable build date | Images dated 1970 or 1980 by reproducible builds are skipped. `docker image inspect --format '{{.Created}}' <image>` shows the date; `RUST_LOG=freshdock=debug` logs the skip. |
+| No usable build date | Images dated 1970 or 1980 by reproducible builds are skipped. `docker image inspect --format '{{.Created}}' <image>` (or `nerdctl image inspect`) shows the date; `RUST_LOG=freshdock=debug` logs the skip. |
 | Already reported | A container is reminded at most every `stale_reminder_days` (default 7). |
 
 If the log line is there but no message arrived, check the target's `triggers`: a

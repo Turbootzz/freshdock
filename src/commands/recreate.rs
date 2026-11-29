@@ -4,13 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
 
-use crate::config::{CredentialStore, PortainerConfig, ResolvedSettings};
+use crate::config::{CredentialStore, PortainerConfig, ResolvedSettings, Runtime, RuntimeSettings};
 use crate::docker::check::DockerCheck;
 use crate::docker::recreate::{Cleanup, DockerOps, recreate_with_health};
 use crate::docker::{Docker, container_name};
 use crate::errors::AppError;
 use crate::health::{Clock, HealthConfig, HealthProbe, TokioClock};
 use crate::labels::{self, Mode, Policy};
+use crate::nerdctl::Nerdctl;
 use crate::portainer::redeploy::{
     RedeployOutcome, RedeployRequest, RedeployTiming, Target, find_target, health_text, redeploy,
 };
@@ -66,31 +67,54 @@ pub async fn run(
     name: String,
     credentials: Arc<CredentialStore>,
     settings: ResolvedSettings,
+    runtime: RuntimeSettings,
     portainer: Option<PortainerConfig>,
 ) -> Result<(), AppError> {
-    let docker = Docker::connect(credentials).await?;
-    if let Some(p) = portainer {
-        let api = PortainerClient::new(crate::http::client_without_redirects()?, &p);
-        return run_portainer(
-            &docker,
-            &api,
-            &RedeployTiming::new(p.deploy_timeout),
-            &HealthConfig::default(),
-            &TokioClock,
-            &name,
-            settings,
-        )
-        .await;
+    let health = HealthConfig::default();
+    match runtime.runtime {
+        Runtime::Docker => {
+            let docker = Docker::connect(credentials).await?;
+            if let Some(p) = portainer {
+                let api = PortainerClient::new(crate::http::client_without_redirects()?, &p);
+                return run_portainer(
+                    &docker,
+                    &api,
+                    &RedeployTiming::new(p.deploy_timeout),
+                    &health,
+                    &TokioClock,
+                    &name,
+                    settings,
+                )
+                .await;
+            }
+            run_with(
+                &docker,
+                &name,
+                &health,
+                &TokioClock,
+                settings,
+                current_unix_timestamp,
+            )
+            .await
+        }
+        Runtime::Nerdctl => {
+            let nerdctl = Nerdctl::connect(&runtime, credentials).await?;
+            nerdctl.sweep_or_warn().await;
+            nerdctl.note_running().await;
+            let result = run_with(
+                &nerdctl,
+                &name,
+                &health,
+                &TokioClock,
+                settings,
+                current_unix_timestamp,
+            )
+            .await;
+            // The daemon does this on every pass; a one-off run has only now.
+            nerdctl.release_unneeded_images().await;
+            result
+        }
     }
-    run_with(
-        &docker,
-        &name,
-        &HealthConfig::default(),
-        &TokioClock,
-        settings,
-        current_unix_timestamp,
-    )
-    .await
 }
 
 /// Testable core of `recreate`: parameterised over the daemon ops, health
@@ -108,11 +132,7 @@ pub async fn run_with(
     let spec = docker.inspect(name).await?;
 
     let empty: HashMap<String, String> = HashMap::new();
-    let policy = opted_in(
-        spec.config.labels.as_ref().unwrap_or(&empty),
-        name,
-        settings,
-    )?;
+    let policy = opted_in(spec.labels().unwrap_or(&empty), name, settings)?;
 
     // A compose member is rolled out with the rest of its project (#78); the
     // operator named one container, but the stack is the unit of work.
@@ -120,7 +140,7 @@ pub async fn run_with(
         && let Some(report) = rollout::for_container(
             docker,
             &spec.name,
-            spec.config.labels.as_ref().unwrap_or(&empty),
+            spec.labels().unwrap_or(&empty),
             &RolloutConfig {
                 health: health.clone(),
                 prune_dangling: settings.prune_dangling,
@@ -377,12 +397,14 @@ mod tests {
                 name: name.to_owned(),
                 image_ref: "nginx:alpine".to_owned(),
                 image_id: None,
-                config: ContainerConfig {
-                    labels: self.labels.clone(),
-                    ..Default::default()
-                },
-                host_config: None,
-                network_endpoints: None,
+                body: crate::docker::spec::SpecBody::Docker(crate::docker::spec::DockerSpec {
+                    config: ContainerConfig {
+                        labels: self.labels.clone(),
+                        ..Default::default()
+                    },
+                    host_config: None,
+                    network_endpoints: None,
+                }),
             })
         }
         async fn pull(&self, _image_ref: &ImageRef) -> Result<(), DockerError> {
@@ -559,16 +581,16 @@ mod tests {
 
     // --- Portainer mode (issue #114) ---
 
+    use crate::docker::container::ContainerInfo;
     use crate::portainer::{PortainerError, Stack, TriggerResult, Webhook, WebhookToken};
-    use bollard::models::ContainerSummary;
 
     /// The read-only daemon: one container, whose id the fake Portainer swaps.
-    struct ReadOnlyNode(Arc<std::sync::Mutex<Vec<ContainerSummary>>>);
+    struct ReadOnlyNode(Arc<std::sync::Mutex<Vec<ContainerInfo>>>);
 
     #[async_trait]
     impl DockerCheck for ReadOnlyNode {
         /// The shared container list.
-        async fn list_running(&self) -> Result<Vec<ContainerSummary>, DockerError> {
+        async fn list_running(&self) -> Result<Vec<ContainerInfo>, DockerError> {
             Ok(self.0.lock().unwrap().clone())
         }
         /// Never needed by a Portainer recreate.
@@ -597,7 +619,7 @@ mod tests {
 
     /// A Portainer with one container webhook that replaces the container when fired.
     struct OneHook {
-        running: Arc<std::sync::Mutex<Vec<ContainerSummary>>>,
+        running: Arc<std::sync::Mutex<Vec<ContainerInfo>>>,
         fired: std::sync::atomic::AtomicUsize,
     }
 
@@ -630,7 +652,7 @@ mod tests {
 
     /// Recreate `c` (labelled `labels`) through the fakes; returns the result and POST count.
     async fn portainer_recreate(labels: &[(&str, &str)]) -> (Result<(), AppError>, usize) {
-        let running = Arc::new(std::sync::Mutex::new(vec![ContainerSummary {
+        let running = Arc::new(std::sync::Mutex::new(vec![ContainerInfo {
             names: Some(vec!["/c".into()]),
             id: Some("old-id".into()),
             image_id: Some("img".into()),
@@ -661,14 +683,14 @@ mod tests {
 
     /// A daemon whose first listing differs from every later one.
     struct ShiftingNode {
-        first: std::sync::Mutex<Option<Vec<ContainerSummary>>>,
-        later: Vec<ContainerSummary>,
+        first: std::sync::Mutex<Option<Vec<ContainerInfo>>>,
+        later: Vec<ContainerInfo>,
     }
 
     #[async_trait]
     impl DockerCheck for ShiftingNode {
         /// The first listing once, then the later one.
-        async fn list_running(&self) -> Result<Vec<ContainerSummary>, DockerError> {
+        async fn list_running(&self) -> Result<Vec<ContainerInfo>, DockerError> {
             Ok(self
                 .first
                 .lock()
@@ -701,8 +723,8 @@ mod tests {
     }
 
     /// A container named `c` with this id and labels.
-    fn named_c(id: &str, labels: &[(&str, &str)]) -> ContainerSummary {
-        ContainerSummary {
+    fn named_c(id: &str, labels: &[(&str, &str)]) -> ContainerInfo {
+        ContainerInfo {
             names: Some(vec!["/c".into()]),
             id: Some(id.into()),
             image_id: Some("img".into()),

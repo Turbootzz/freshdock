@@ -91,6 +91,29 @@ pub trait DockerOps: Sync {
     /// turns `network_mode: service:X` into `container:<id of X>` at create
     /// time, and that id dies with the replaced container.
     async fn list_network_dependents(&self, name: &str) -> Result<Vec<String>, DockerError>;
+    /// Refuse, before `owner` is stopped, an update whose dependents (the
+    /// list the swap will repair) could not be re-created after it. Preflight
+    /// already checked those it saw, but the list is taken again after the
+    /// pull and the pre-update hook, and a dependent started in between has
+    /// been checked by nothing.
+    ///
+    /// Whether a failed final listing of the dependents must stop the update
+    /// before the owner's stop. Docker's policy is to carry on without them
+    /// (with a warning), so the default is `false`. A backend that checks the
+    /// dependents before the stop (see
+    /// [`preflight_dependents`](DockerOps::preflight_dependents)) can't check
+    /// what it couldn't list, and says `true`.
+    fn dependents_must_be_listed(&self) -> bool {
+        false
+    }
+    /// Defaulted like [`preflight_recreate`](DockerOps::preflight_recreate).
+    async fn preflight_dependents(
+        &self,
+        _owner: &str,
+        _dependents: &[String],
+    ) -> Result<(), DockerError> {
+        Ok(())
+    }
     /// Every container of a compose project, **including stopped ones** (#78).
     /// `all: true` is the point: an exited one-shot is invisible otherwise.
     ///
@@ -195,13 +218,9 @@ async fn swap_container(
     image: &str,
     ts_provider: &impl Fn() -> i64,
 ) -> Result<(String, String), SwapError> {
-    ops.stop(
-        name,
-        spec.config.stop_signal.as_deref(),
-        spec.config.stop_timeout,
-    )
-    .await
-    .map_err(SwapError::Stop)?;
+    ops.stop(name, spec.stop_signal(), spec.stop_timeout())
+        .await
+        .map_err(SwapError::Stop)?;
     let archive = ops
         .rename(name, ts_provider())
         .await
@@ -280,11 +299,24 @@ pub async fn recreate_one(
     // dependents" and say so.
     let dependents = match ops.list_network_dependents(name).await {
         Ok(dependents) => dependents,
+        // Nothing has been stopped yet, so the update can wait for a pass
+        // whose listing works.
+        Err(e) if ops.dependents_must_be_listed() => {
+            return Err(DockerError::Runtime(format!(
+                "could not list the containers sharing {name}'s network namespace, so it was \
+                 not updated: a dependent that can't be listed can't be checked or re-attached \
+                 ({e})"
+            )));
+        }
         Err(e) => {
             warn!(container = %name, error = %e, "could not list network-namespace dependents; continuing without re-attaching any");
             Vec::new()
         }
     };
+    // The list the swap repairs is the one checked, still before the stop.
+    if !dependents.is_empty() {
+        ops.preflight_dependents(&spec.name, &dependents).await?;
+    }
     // From here on the container is addressed by its INSPECTED name, not the
     // caller's argument: `recreate <id>` must still name the replacement (and
     // the archive) after the real container name, never the id string.
@@ -351,10 +383,7 @@ async fn reattach_dependents(
 /// is.
 fn rewrite_owner_reference(spec: &mut ContainerSpec, owner_name: &str, new_owner_id: Option<&str>) {
     let Some(new_id) = new_owner_id else { return };
-    let Some(host_config) = spec.host_config.as_mut() else {
-        return;
-    };
-    let Some(mode) = host_config.network_mode.as_deref() else {
+    let Some(mode) = spec.network_mode() else {
         return;
     };
     let Some(reference) = container_reference(mode) else {
@@ -368,7 +397,7 @@ fn rewrite_owner_reference(spec: &mut ContainerSpec, owner_name: &str, new_owner
     if reference == owner_name {
         return;
     }
-    host_config.network_mode = Some(format!("container:{new_id}"));
+    spec.set_network_mode(format!("container:{new_id}"));
 }
 
 /// Drop the settings Docker refuses to accept alongside a container-scoped
@@ -389,19 +418,11 @@ fn rewrite_owner_reference(spec: &mut ContainerSpec, owner_name: &str, new_owner
 /// Deliberately scoped to the dependent repair: the container being *updated*
 /// owns its network stack and must round-trip it byte-for-byte.
 fn strip_shared_namespace_conflicts(spec: &mut ContainerSpec) {
-    let shares_namespace = spec
-        .host_config
-        .as_ref()
-        .and_then(|hc| hc.network_mode.as_deref())
-        .and_then(container_reference)
-        .is_some();
+    let shares_namespace = spec.network_mode().and_then(container_reference).is_some();
     if !shares_namespace {
         return;
     }
-    spec.config.hostname = None;
-    spec.config.domainname = None;
-    spec.config.exposed_ports = None;
-    spec.network_endpoints = None;
+    spec.drop_own_network_identity();
 }
 
 /// One dependent's repair cycle: `inspect → rewrite NetworkMode → stop →
@@ -732,17 +753,12 @@ pub async fn recreate_one_shot(
 /// longer referenced by it). Every step is best-effort: a failure — notably a
 /// 409 from removing an image still used by another container, which is the
 /// desired guard — is logged and swallowed, never failing the completed update.
-/// A 409 from `remove_image` means another container still references the image
-/// — the intended guard against deleting a shared base, not a real failure. Any
-/// other error (network, daemon, not-found) is a genuine cleanup error.
+/// A conflict (Docker's 409) from `remove_image` means another container still
+/// references the image — the intended guard against deleting a shared base,
+/// not a real failure. Any other error (network, daemon, not-found) is a
+/// genuine cleanup error.
 fn is_image_in_use(e: &DockerError) -> bool {
-    matches!(
-        e,
-        DockerError::Bollard(bollard::errors::Error::DockerResponseServerError {
-            status_code: 409,
-            ..
-        })
-    )
+    e.is_conflict()
 }
 
 async fn run_cleanup(ops: &impl DockerOps, cleanup: Cleanup, old_image_id: Option<&str>) {
@@ -843,6 +859,10 @@ mod tests {
         dependent_tag_lookup_fails: bool,
         /// `Config.Image` a dependent's `inspect` reports, when not `alpine:3.20`.
         dependent_image_ref: Option<String>,
+        /// When set, `preflight_dependents` refuses (and records the call).
+        refuse_dependents: bool,
+        /// What `dependents_must_be_listed` says.
+        dependents_must_be_listed: bool,
     }
 
     impl RecordingOps {
@@ -1012,20 +1032,22 @@ mod tests {
                     // carries a daemon-generated hostname (its own short id)
                     // and the image's EXPOSE merged into ExposedPorts — the
                     // very pair the daemon then refuses to accept back.
-                    config: bollard::models::ContainerConfig {
-                        hostname: Some("7c0ffee1d0de".to_owned()),
-                        domainname: Some("lan".to_owned()),
-                        exposed_ports: Some(vec!["80/tcp".to_owned()]),
-                        ..Default::default()
-                    },
-                    host_config: Some(bollard::models::HostConfig {
-                        network_mode: self.dependent_network_mode.clone(),
-                        ..Default::default()
+                    body: crate::docker::spec::SpecBody::Docker(crate::docker::spec::DockerSpec {
+                        config: bollard::models::ContainerConfig {
+                            hostname: Some("7c0ffee1d0de".to_owned()),
+                            domainname: Some("lan".to_owned()),
+                            exposed_ports: Some(vec!["80/tcp".to_owned()]),
+                            ..Default::default()
+                        },
+                        host_config: Some(bollard::models::HostConfig {
+                            network_mode: self.dependent_network_mode.clone(),
+                            ..Default::default()
+                        }),
+                        network_endpoints: Some(std::collections::HashMap::from([(
+                            "bridge".to_owned(),
+                            bollard::models::EndpointSettings::default(),
+                        )])),
                     }),
-                    network_endpoints: Some(std::collections::HashMap::from([(
-                        "bridge".to_owned(),
-                        bollard::models::EndpointSettings::default(),
-                    )])),
                 });
             }
             Ok(ContainerSpec {
@@ -1039,16 +1061,18 @@ mod tests {
                 image_id: (!self.omit_image_id).then(|| "sha256:oldimg".to_owned()),
                 // The updated container owns its network stack, so it carries
                 // exactly the fields a container-scoped dependent must not.
-                config: bollard::models::ContainerConfig {
-                    hostname: Some("fd-smoke".to_owned()),
-                    exposed_ports: Some(vec!["80/tcp".to_owned()]),
-                    ..Default::default()
-                },
-                host_config: None,
-                network_endpoints: Some(std::collections::HashMap::from([(
-                    "bridge".to_owned(),
-                    bollard::models::EndpointSettings::default(),
-                )])),
+                body: crate::docker::spec::SpecBody::Docker(crate::docker::spec::DockerSpec {
+                    config: bollard::models::ContainerConfig {
+                        hostname: Some("fd-smoke".to_owned()),
+                        exposed_ports: Some(vec!["80/tcp".to_owned()]),
+                        ..Default::default()
+                    },
+                    host_config: None,
+                    network_endpoints: Some(std::collections::HashMap::from([(
+                        "bridge".to_owned(),
+                        bollard::models::EndpointSettings::default(),
+                    )])),
+                }),
             })
         }
 
@@ -1086,7 +1110,7 @@ mod tests {
             }
             // Record what the daemon would actually be sent, not what the spec
             // holds — the two differ exactly where a bug would live.
-            let body = spec.to_create_body(image);
+            let body = spec.to_create_body(image)?;
             self.created.lock().unwrap().push(CreatedContainer {
                 container: name.to_owned(),
                 image: body.image.clone().unwrap_or_default(),
@@ -1177,6 +1201,75 @@ mod tests {
             }
             Ok(self.dependents.clone())
         }
+
+        fn dependents_must_be_listed(&self) -> bool {
+            self.dependents_must_be_listed
+        }
+
+        async fn preflight_dependents(
+            &self,
+            owner: &str,
+            dependents: &[String],
+        ) -> Result<(), DockerError> {
+            if !self.refuse_dependents {
+                return Ok(());
+            }
+            self.record(format!(
+                "preflight_dependents:{owner}:{}",
+                dependents.join(",")
+            ));
+            Err(DockerError::Unsupported(format!(
+                "{owner} shares its network namespace with {}",
+                dependents.join(", ")
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_dependent_listing_stops_the_update_where_the_backend_says_so() {
+        // #115 review: on nerdctl, a sidecar that joined during the hook and
+        // a listing that then timed out would leave it on the old namespace.
+        let ops = RecordingOps {
+            dependents_must_be_listed: true,
+            ..RecordingOps::default().with_failing_dependent_listing()
+        };
+        let err = recreate_one(&ops, "fd-smoke", &LifecycleHooks::default(), || {
+            1_700_000_000
+        })
+        .await
+        .expect_err("refused before the stop");
+        assert!(err.to_string().contains("not updated"), "{err}");
+        assert!(
+            !ops.into_calls().iter().any(|c| c.starts_with("stop")),
+            "nothing was stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dependents_the_swap_repairs_are_checked_before_the_stop() {
+        // A dependent started during the pull or the pre-update hook is in
+        // the final list but was never seen by preflight (#115 review).
+        let ops = RecordingOps {
+            refuse_dependents: true,
+            ..RecordingOps::with_dependent("fd-late", "container:fd-smoke")
+        };
+        let err = recreate_one(&ops, "fd-smoke", &LifecycleHooks::default(), || {
+            1_700_000_000
+        })
+        .await
+        .expect_err("refused before the stop");
+        assert!(err.to_string().contains("fd-late"), "{err}");
+        let calls = ops.into_calls();
+        assert!(
+            calls.contains(&"preflight_dependents:fd-smoke:fd-late".to_owned()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("stop")
+                || c.starts_with("rename")
+                || c.starts_with("create")),
+            "nothing was touched: {calls:?}"
+        );
     }
 
     #[async_trait]
@@ -1958,20 +2051,17 @@ mod tests {
                 name: "vpn-peer".to_owned(),
                 image_ref: "alpine:3.20".to_owned(),
                 image_id: None,
-                config: bollard::models::ContainerConfig::default(),
-                host_config: Some(bollard::models::HostConfig {
-                    network_mode: Some(mode.to_owned()),
-                    ..Default::default()
+                body: crate::docker::spec::SpecBody::Docker(crate::docker::spec::DockerSpec {
+                    config: bollard::models::ContainerConfig::default(),
+                    host_config: Some(bollard::models::HostConfig {
+                        network_mode: Some(mode.to_owned()),
+                        ..Default::default()
+                    }),
+                    network_endpoints: None,
                 }),
-                network_endpoints: None,
             }
         }
-        let mode_of = |spec: &ContainerSpec| {
-            spec.host_config
-                .as_ref()
-                .and_then(|hc| hc.network_mode.clone())
-                .unwrap()
-        };
+        let mode_of = |spec: &ContainerSpec| spec.network_mode().unwrap().to_owned();
 
         let mut by_id = spec_with("container:0123456789abcdef");
         rewrite_owner_reference(&mut by_id, "fd-smoke", Some("new-id"));
@@ -2250,9 +2340,11 @@ mod tests {
                 name: name.to_owned(),
                 image_ref: "nginx:alpine".to_owned(),
                 image_id: None,
-                config: bollard::models::ContainerConfig::default(),
-                host_config: None,
-                network_endpoints: None,
+                body: crate::docker::spec::SpecBody::Docker(crate::docker::spec::DockerSpec {
+                    config: bollard::models::ContainerConfig::default(),
+                    host_config: None,
+                    network_endpoints: None,
+                }),
             })
         }
 

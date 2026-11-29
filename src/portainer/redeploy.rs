@@ -5,7 +5,6 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bollard::models::ContainerSummary;
 use futures::future::join_all;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -13,6 +12,7 @@ use tracing::{debug, info, warn};
 use super::{DeployMark, PortainerApi, PortainerError, StackFailure, TriggerResult, Webhook};
 use crate::compose;
 use crate::docker::check::DockerCheck;
+use crate::docker::container::ContainerInfo;
 use crate::docker::{DockerError, container_name, network_mode_references};
 use crate::health::{
     Clock, ContainerRuntimeState, HealthConfig, HealthOutcome, HealthProbe, wait_for_health,
@@ -346,12 +346,12 @@ where
             .pop()
             .and_then(|s| s.webhook.clone().map(|token| (s, token)))
         {
-            let members: Vec<&ContainerSummary> = before
+            let members: Vec<&ContainerInfo> = before
                 .iter()
                 .filter(|c| label(c, compose::LABEL_PROJECT) == Some(project))
                 .collect();
             let everyone = docker.project_containers(project).await?;
-            let everyone: Vec<&ContainerSummary> = match &everyone {
+            let everyone: Vec<&ContainerInfo> = match &everyone {
                 Some(all) => all.iter().collect(),
                 None => members.clone(),
             };
@@ -492,9 +492,9 @@ where
 
 /// The running container a [`Target`] refers to; an id only ever matches exactly.
 pub(crate) fn find_target<'a>(
-    running: &'a [ContainerSummary],
+    running: &'a [ContainerInfo],
     target: Target<'_>,
-) -> Option<&'a ContainerSummary> {
+) -> Option<&'a ContainerInfo> {
     let target = match target {
         Target::Id(id) => {
             return running
@@ -516,12 +516,12 @@ pub(crate) fn find_target<'a>(
 }
 
 /// One label of a listing row.
-fn label<'a>(c: &'a ContainerSummary, key: &str) -> Option<&'a str> {
+fn label<'a>(c: &'a ContainerInfo, key: &str) -> Option<&'a str> {
     c.labels.as_ref()?.get(key).map(String::as_str)
 }
 
 /// The id `name` runs under in `list`, if it is listed.
-fn id_in(list: &[ContainerSummary], name: &str) -> Option<String> {
+fn id_in(list: &[ContainerInfo], name: &str) -> Option<String> {
     list.iter()
         .find(|c| container_name(c) == name)
         .map(|c| c.id.clone().unwrap_or_default())
@@ -529,13 +529,12 @@ fn id_in(list: &[ContainerSummary], name: &str) -> Option<String> {
 
 /// Why the stack webhook must not fire, if any member makes it unsafe.
 fn stack_blocker(
-    before: &[ContainerSummary],
-    members: &[&ContainerSummary],
-    everyone: &[&ContainerSummary],
+    before: &[ContainerInfo],
+    members: &[&ContainerInfo],
+    everyone: &[&ContainerInfo],
     own_id_prefix: Option<&str>,
 ) -> Option<SkipReason> {
-    let has = |c: &ContainerSummary,
-               check: fn(&std::collections::HashMap<String, String>) -> bool| {
+    let has = |c: &ContainerInfo, check: fn(&std::collections::HashMap<String, String>) -> bool| {
         c.labels.as_ref().is_some_and(check)
     };
     // Stopped members count too: the stack's compose up may start them.
@@ -570,8 +569,8 @@ fn stack_blocker(
 
 /// Why a container webhook for the trigger must not fire, if anything.
 fn container_veto(
-    before: &[ContainerSummary],
-    trigger: &ContainerSummary,
+    before: &[ContainerInfo],
+    trigger: &ContainerInfo,
     name: &str,
     id: &str,
 ) -> Option<SkipReason> {
@@ -592,13 +591,12 @@ fn container_veto(
 }
 
 /// Every running container in `name`'s network namespace, opted out or not.
-fn namespace_dependents(running: &[ContainerSummary], name: &str, id: &str) -> Vec<String> {
+fn namespace_dependents(running: &[ContainerInfo], name: &str, id: &str) -> Vec<String> {
     running
         .iter()
         .filter(|c| {
-            c.host_config
-                .as_ref()
-                .and_then(|hc| hc.network_mode.as_deref())
+            c.network_mode
+                .as_deref()
                 .is_some_and(|mode| network_mode_references(mode, name, id))
         })
         .map(container_name)
@@ -677,13 +675,13 @@ struct StackFacts {
 /// How the wait after firing ended.
 enum Observed {
     /// The trigger runs under a new id; the listing to gate from.
-    Replaced(Vec<ContainerSummary>),
+    Replaced(Vec<ContainerInfo>),
     /// The trigger came back under a new id and exited at once.
     Crashed,
     /// A stack deploy left the trigger alone; siblings in the last listing may have changed.
     NotReplaced {
         cause: NotLanded,
-        list: Vec<ContainerSummary>,
+        list: Vec<ContainerInfo>,
     },
     NotLanded(NotLanded),
 }
@@ -702,7 +700,7 @@ where
     let mut last_busy = w.fired_at;
     let mut saw_deploying = false;
     let mut status_seen = false;
-    let mut replaced: Option<(Instant, Vec<ContainerSummary>)> = None;
+    let mut replaced: Option<(Instant, Vec<ContainerInfo>)> = None;
     let mut last_list = Vec::new();
     let not_replaced = |deployed| NotLanded::NotReplaced {
         deployed,
@@ -797,7 +795,7 @@ where
 /// Has every member a new id, or come back under one and exited?
 async fn settled<D: DockerCheck + Sync>(
     docker: &D,
-    list: &[ContainerSummary],
+    list: &[ContainerInfo],
     members: &[Member],
 ) -> bool {
     for m in members {
@@ -834,7 +832,7 @@ struct Gate {
 async fn health_gates<D: DockerCheck + Sync>(
     docker: &D,
     members: &[Member],
-    after: &[ContainerSummary],
+    after: &[ContainerInfo],
     health: &HealthConfig,
     clock: &impl Clock,
 ) -> Vec<Gate> {
@@ -911,7 +909,6 @@ mod tests {
     use crate::health::{ContainerRuntimeState, TokioClock};
     use crate::portainer::{Stack, StackFailure, WebhookToken};
     use async_trait::async_trait;
-    use bollard::models::ContainerSummaryHostConfig;
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -920,8 +917,8 @@ mod tests {
     const CONTAINER_TOKEN: &str = "6d5c8f0e-1111-4222-8333-944455556666";
 
     /// A running container row with labels.
-    fn row(name: &str, id: &str, image_id: &str, labels: &[(&str, &str)]) -> ContainerSummary {
-        ContainerSummary {
+    fn row(name: &str, id: &str, image_id: &str, labels: &[(&str, &str)]) -> ContainerInfo {
+        ContainerInfo {
             names: Some(vec![format!("/{name}")]),
             id: Some(id.to_owned()),
             image_id: Some(image_id.to_owned()),
@@ -936,7 +933,7 @@ mod tests {
     }
 
     /// A compose service row in project `shop`.
-    fn service(name: &str, id: &str, image_id: &str) -> ContainerSummary {
+    fn service(name: &str, id: &str, image_id: &str) -> ContainerInfo {
         row(
             name,
             id,
@@ -959,7 +956,7 @@ mod tests {
     /// Shared daemon state the two fakes act on.
     #[derive(Default)]
     struct World {
-        running: Mutex<Vec<ContainerSummary>>,
+        running: Mutex<Vec<ContainerInfo>>,
         /// Swaps applied once the webhook fired, each after its own number of listings.
         pending: Mutex<Vec<(usize, Swap)>>,
         /// Name to id of replacements that exited at once.
@@ -967,11 +964,11 @@ mod tests {
         /// Inspect answers by id or name; the last one repeats.
         health: Mutex<HashMap<String, VecDeque<Probe>>>,
         /// Project containers that are not running.
-        stopped: Mutex<Vec<ContainerSummary>>,
+        stopped: Mutex<Vec<ContainerInfo>>,
         /// Names whose inspect fails with something other than a 404.
         broken: Mutex<Vec<String>>,
         /// Rows that answer 404 for this many inspects, then run again.
-        returning: Mutex<HashMap<String, (usize, ContainerSummary)>>,
+        returning: Mutex<HashMap<String, (usize, ContainerInfo)>>,
         /// Names whose status the fake cannot determine (`Ok(None)`).
         undetermined: Mutex<Vec<String>>,
     }
@@ -1014,7 +1011,7 @@ mod tests {
 
     impl World {
         /// A world with these containers running.
-        fn with(running: Vec<ContainerSummary>) -> Arc<Self> {
+        fn with(running: Vec<ContainerInfo>) -> Arc<Self> {
             Arc::new(Self {
                 running: Mutex::new(running),
                 ..Default::default()
@@ -1084,7 +1081,7 @@ mod tests {
     #[async_trait]
     impl DockerCheck for FakeDocker {
         /// The current running list, after applying due swaps.
-        async fn list_running(&self) -> Result<Vec<ContainerSummary>, DockerError> {
+        async fn list_running(&self) -> Result<Vec<ContainerInfo>, DockerError> {
             self.0.tick();
             Ok(self.0.running.lock().unwrap().clone())
         }
@@ -1106,7 +1103,7 @@ mod tests {
         async fn project_containers(
             &self,
             project: &str,
-        ) -> Result<Option<Vec<ContainerSummary>>, DockerError> {
+        ) -> Result<Option<Vec<ContainerInfo>>, DockerError> {
             let running = self.0.running.lock().unwrap().clone();
             let stopped = self.0.stopped.lock().unwrap().clone();
             Ok(Some(
@@ -1857,10 +1854,7 @@ mod tests {
             "img-side",
             &[("freshdock.enable", "false")],
         );
-        sidecar.host_config = Some(ContainerSummaryHostConfig {
-            network_mode: Some("container:vpn".into()),
-            ..Default::default()
-        });
+        sidecar.network_mode = Some("container:vpn".into());
         let world = World::with(vec![row("vpn", "id-vpn", "img-old", &[]), sidecar]);
         let api = FakePortainer::new(&world).container_hook("id-vpn");
         let out = run(&world, &api, scheduled("vpn")).await.unwrap();
@@ -1992,10 +1986,7 @@ mod tests {
     async fn stack_member_namespace_dependents_outside_the_stack_block_it() {
         let sidecar = |name: &str, labels: &[(&str, &str)]| {
             let mut c = row(name, &format!("id-{name}"), "img-side", labels);
-            c.host_config = Some(ContainerSummaryHostConfig {
-                network_mode: Some("container:shop-api-1".into()),
-                ..Default::default()
-            });
+            c.network_mode = Some("container:shop-api-1".into());
             c
         };
         let mut running = vec![

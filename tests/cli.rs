@@ -156,3 +156,29 @@ fn partial_portainer_env_is_a_config_error_before_docker() {
     assert!(!stderr.contains("ptr_do_not_print"), "{stderr}");
     let _ = std::fs::remove_file(&cfg);
 }
+
+/// Portainer mode under the nerdctl runtime fails at config load, before any runtime call.
+#[test]
+fn portainer_with_nerdctl_is_a_config_error_before_connecting() {
+    let cfg = temp_config(
+        "portainer-nerdctl",
+        "[settings]\nruntime = \"nerdctl\"\n\n[portainer]\nurl = \"http://portainer:9000\"\n\
+         api_key = \"ptr_do_not_print\"\nendpoint_id = 3\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_freshdock"))
+        .args(["--config", cfg.to_str().unwrap(), "check"])
+        .env_remove("FRESHDOCK_RUNTIME")
+        .output()
+        .expect("spawn freshdock binary");
+    assert!(
+        !out.status.success(),
+        "Portainer mode must not silently run against nerdctl"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Portainer mode needs the docker runtime"),
+        "expected a runtime config error, got: {stderr}"
+    );
+    assert!(!stderr.contains("ptr_do_not_print"), "{stderr}");
+    let _ = std::fs::remove_file(&cfg);
+}

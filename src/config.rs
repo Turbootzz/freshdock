@@ -117,6 +117,119 @@ pub struct Settings {
     /// Minimum days between two stale alerts for the same container.
     #[serde(default)]
     pub stale_reminder_days: Option<u32>,
+    /// Which container runtime to manage: `docker` (the default, which also
+    /// covers Podman's Docker-compatible socket) or `nerdctl`.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// The nerdctl binary, when `runtime = "nerdctl"`. Defaults to `nerdctl`
+    /// looked up on `PATH`.
+    #[serde(default)]
+    pub nerdctl_path: Option<String>,
+    /// The containerd namespace nerdctl works in. Defaults to nerdctl's own
+    /// default, `default`.
+    #[serde(default)]
+    pub containerd_namespace: Option<String>,
+}
+
+/// The container runtime freshdock drives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Runtime {
+    /// The Docker Engine API (Docker, or Podman's compatible socket).
+    #[default]
+    Docker,
+    /// containerd, through the nerdctl binary.
+    Nerdctl,
+}
+
+impl std::str::FromStr for Runtime {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "docker" => Ok(Runtime::Docker),
+            "nerdctl" => Ok(Runtime::Nerdctl),
+            _ => Err(()),
+        }
+    }
+}
+
+impl fmt::Display for Runtime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Runtime::Docker => "docker",
+            Runtime::Nerdctl => "nerdctl",
+        })
+    }
+}
+
+/// Which runtime to connect to, and how. Kept apart from [`ResolvedSettings`],
+/// which is `Copy` and threads through the scheduler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    pub runtime: Runtime,
+    pub nerdctl_path: String,
+    pub containerd_namespace: String,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            runtime: Runtime::Docker,
+            nerdctl_path: "nerdctl".to_owned(),
+            containerd_namespace: "default".to_owned(),
+        }
+    }
+}
+
+/// Overlay `FRESHDOCK_RUNTIME` / `FRESHDOCK_NERDCTL_PATH` /
+/// `FRESHDOCK_CONTAINERD_NAMESPACE` onto the `[settings]` table (env wins per
+/// field), then validate. Like the other settings, an invalid runtime warns and
+/// falls back rather than stopping the start.
+fn resolve_runtime<I>(settings: &Settings, env_vars: I) -> Result<RuntimeSettings, ConfigError>
+where
+    I: Iterator<Item = (String, String)>,
+{
+    let mut runtime = settings.runtime.clone().map(|v| (v, "[settings] runtime"));
+    let mut nerdctl_path = settings.nerdctl_path.clone();
+    let mut namespace = settings.containerd_namespace.clone();
+    for (key, value) in env_vars {
+        match key.as_str() {
+            "FRESHDOCK_RUNTIME" => runtime = Some((value, "FRESHDOCK_RUNTIME")),
+            "FRESHDOCK_NERDCTL_PATH" => nerdctl_path = Some(value),
+            "FRESHDOCK_CONTAINERD_NAMESPACE" => namespace = Some(value),
+            _ => {}
+        }
+    }
+    let defaults = RuntimeSettings::default();
+    // Unlike the other settings, a bad runtime is an error, not a fallback:
+    // a typo would otherwise quietly point freshdock at the wrong kind of
+    // daemon.
+    let runtime = match runtime {
+        None => defaults.runtime,
+        Some((raw, origin)) => raw.parse().map_err(|()| ConfigError::InvalidRuntime {
+            value: raw.clone(),
+            origin,
+        })?,
+    };
+    let non_empty = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    Ok(RuntimeSettings {
+        runtime,
+        nerdctl_path: non_empty(nerdctl_path).unwrap_or(defaults.nerdctl_path),
+        containerd_namespace: non_empty(namespace).unwrap_or(defaults.containerd_namespace),
+    })
+}
+
+/// Settings a runtime cannot honour. nerdctl compose records no dependency
+/// labels, so compose-aware rollouts have nothing to order by: under nerdctl
+/// every container is updated on its own, as with `compose_aware = false`.
+fn apply_runtime_limits(settings: &mut ResolvedSettings, runtime: &RuntimeSettings) {
+    if runtime.runtime == Runtime::Nerdctl && settings.compose_aware {
+        info!(
+            "nerdctl compose records no service dependencies, so compose projects are \
+             updated one container at a time (compose_aware is off under nerdctl)"
+        );
+        settings.compose_aware = false;
+    }
 }
 
 /// Validated [`Settings`], ready for the commands. `Copy` so it threads cheaply
@@ -420,6 +533,20 @@ where
     }))
 }
 
+/// Refuse Portainer mode under nerdctl, since Portainer redeploys Docker stacks only.
+fn check_portainer_runtime(
+    runtime: &RuntimeSettings,
+    portainer: Option<&PortainerConfig>,
+) -> Result<(), ConfigError> {
+    if runtime.runtime == Runtime::Nerdctl && portainer.is_some() {
+        return Err(portainer_error(
+            "Portainer mode needs the docker runtime, but runtime is nerdctl; \
+             remove the [portainer] settings (FRESHDOCK_PORTAINER_*) or set runtime = \"docker\"",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the Portainer base URL without ever echoing it.
 fn parse_portainer_url(raw: &str) -> Result<Url, ConfigError> {
     let url = Url::parse(raw.trim()).map_err(|_| portainer_error("url is not a valid URL"))?;
@@ -610,6 +737,7 @@ pub struct LoadedConfig {
     pub credentials: Arc<CredentialStore>,
     pub notifications: NotificationConfig,
     pub settings: ResolvedSettings,
+    pub runtime: RuntimeSettings,
     /// Set when the opt-in Portainer redeploy backend is configured (#114).
     pub portainer: Option<PortainerConfig>,
 }
@@ -628,12 +756,14 @@ pub enum ConfigError {
         line: Option<usize>,
         message: String,
     },
+    #[error("invalid runtime {value:?} in {origin}: expected docker or nerdctl")]
+    InvalidRuntime { value: String, origin: &'static str },
     #[error("invalid Portainer config: {0}")]
     Portainer(String),
 }
 
 /// Env names freshdock reads on their own (no `<NAME>` component).
-const PLAIN_ENV_NAMES: [&str; 18] = [
+const PLAIN_ENV_NAMES: [&str; 21] = [
     "CONFIG",
     "INTERVAL",
     "TICK",
@@ -648,6 +778,9 @@ const PLAIN_ENV_NAMES: [&str; 18] = [
     "STALE_DAYS",
     "STALE_REMINDER_DAYS",
     "LIVE_REQUIRED",
+    "RUNTIME",
+    "NERDCTL_PATH",
+    "CONTAINERD_NAMESPACE",
     "PORTAINER_URL",
     "PORTAINER_API_KEY",
     "PORTAINER_ENDPOINT_ID",
@@ -817,14 +950,18 @@ impl Config {
         // cheap).
         let notifications =
             build_notifications(std::mem::take(&mut config.notifications), std::env::vars());
-        let settings = resolve_settings(std::mem::take(&mut config.settings), std::env::vars());
+        let runtime = resolve_runtime(&config.settings, std::env::vars())?;
+        let mut settings = resolve_settings(std::mem::take(&mut config.settings), std::env::vars());
+        apply_runtime_limits(&mut settings, &runtime);
         let portainer = resolve_portainer(config.portainer.take(), std::env::vars())?;
+        check_portainer_runtime(&runtime, portainer.as_ref())?;
         let credentials = Arc::new(build_store(config, std::env::vars()));
         log_credentials_loaded(&credentials);
         Ok(LoadedConfig {
             credentials,
             notifications,
             settings,
+            runtime,
             portainer,
         })
     }
@@ -870,8 +1007,11 @@ FRESHDOCK_NOTIFY_ALL                 true/false/1/0 (every enabled container not
 FRESHDOCK_COMPOSE_AWARE              true/false/1/0 (roll a compose project out as one unit; on by default)\n  \
 FRESHDOCK_ONE_SHOT_TIMEOUT           seconds a compose one-shot may run before a rollout gives up (default 600)\n  \
 FRESHDOCK_STALE_DAYS                 alert when a running image is this many days old (unset or 0: off)\n  \
-FRESHDOCK_STALE_REMINDER_DAYS        days between stale alerts for one container (default 7)\n\
-Optional Portainer redeploy backend (set all of URL, API_KEY and ENDPOINT_ID, or none):\n  \
+FRESHDOCK_STALE_REMINDER_DAYS        days between stale alerts for one container (default 7)\n  \
+FRESHDOCK_RUNTIME                    docker|nerdctl (default docker; nerdctl drives containerd, rootful only)\n  \
+FRESHDOCK_NERDCTL_PATH               the nerdctl binary (default: nerdctl on PATH)\n  \
+FRESHDOCK_CONTAINERD_NAMESPACE       containerd namespace for nerdctl (default: default)\n\
+Optional Portainer redeploy backend, docker runtime only (set all of URL, API_KEY and ENDPOINT_ID, or none):\n  \
 FRESHDOCK_PORTAINER_URL              e.g. http://portainer:9000\n  \
 FRESHDOCK_PORTAINER_API_KEY          API key of a Portainer user with read-only access\n  \
 FRESHDOCK_PORTAINER_ENDPOINT_ID      Portainer environment id of this Docker host\n  \
@@ -2970,6 +3110,115 @@ mod tests {
     }
 
     #[test]
+    fn runtime_defaults_to_docker() {
+        assert_eq!(
+            resolve_runtime(&Config::default().settings, env(&[])).unwrap(),
+            RuntimeSettings::default()
+        );
+        assert_eq!(RuntimeSettings::default().runtime, Runtime::Docker);
+    }
+
+    #[test]
+    fn runtime_settings_come_from_the_file() {
+        let cfg = Config::from_toml(
+            "[settings]\nruntime = \"nerdctl\"\nnerdctl_path = \"/usr/local/bin/nerdctl\"\n\
+             containerd_namespace = \"apps\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_runtime(&cfg.settings, env(&[])).unwrap(),
+            RuntimeSettings {
+                runtime: Runtime::Nerdctl,
+                nerdctl_path: "/usr/local/bin/nerdctl".to_owned(),
+                containerd_namespace: "apps".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn env_runtime_settings_override_the_file() {
+        let cfg = Config::from_toml("[settings]\nruntime = \"docker\"\n").unwrap();
+        let resolved = resolve_runtime(
+            &cfg.settings,
+            env(&[
+                ("FRESHDOCK_RUNTIME", "NerdCtl"),
+                ("FRESHDOCK_NERDCTL_PATH", "/opt/nerdctl"),
+                ("FRESHDOCK_CONTAINERD_NAMESPACE", "freshdock-test"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.runtime,
+            Runtime::Nerdctl,
+            "matching is case-insensitive"
+        );
+        assert_eq!(resolved.nerdctl_path, "/opt/nerdctl");
+        assert_eq!(resolved.containerd_namespace, "freshdock-test");
+    }
+
+    #[test]
+    fn an_invalid_runtime_is_an_error_naming_its_source() {
+        let cfg = Config::from_toml("[settings]\nruntime = \"containerd\"\n").unwrap();
+        let err = resolve_runtime(&cfg.settings, env(&[]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid runtime \"containerd\" in [settings] runtime: expected docker or nerdctl"
+        );
+        let err = resolve_runtime(
+            &Config::default().settings,
+            env(&[("FRESHDOCK_RUNTIME", "nerdcl")]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"nerdcl\" in FRESHDOCK_RUNTIME"), "{err}");
+    }
+
+    #[test]
+    fn blank_nerdctl_settings_fall_back_to_the_defaults() {
+        let resolved = resolve_runtime(
+            &Config::default().settings,
+            env(&[
+                ("FRESHDOCK_NERDCTL_PATH", "  "),
+                ("FRESHDOCK_CONTAINERD_NAMESPACE", ""),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(resolved, RuntimeSettings::default());
+    }
+
+    #[test]
+    fn nerdctl_turns_compose_aware_off() {
+        let nerdctl = RuntimeSettings {
+            runtime: Runtime::Nerdctl,
+            ..RuntimeSettings::default()
+        };
+        let mut settings = ResolvedSettings::default();
+        apply_runtime_limits(&mut settings, &nerdctl);
+        assert!(!settings.compose_aware);
+
+        let mut settings = ResolvedSettings::default();
+        apply_runtime_limits(&mut settings, &RuntimeSettings::default());
+        assert!(
+            settings.compose_aware,
+            "docker keeps compose-aware rollouts"
+        );
+    }
+
+    #[test]
+    fn runtime_env_names_are_recognised() {
+        assert!(
+            unrecognised_env_names(env(&[
+                ("FRESHDOCK_RUNTIME", "nerdctl"),
+                ("FRESHDOCK_NERDCTL_PATH", "/x"),
+                ("FRESHDOCK_CONTAINERD_NAMESPACE", "y"),
+            ]))
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn invalid_env_compose_aware_is_ignored_keeping_the_file_value() {
         let cfg = Config::from_toml("[settings]\ncompose_aware = false\n").unwrap();
         let resolved = resolve_settings(cfg.settings, env(&[("FRESHDOCK_COMPOSE_AWARE", "yes")]));
@@ -3176,6 +3425,26 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Portainer mode under nerdctl is a startup error; under docker, or without Portainer, it is not.
+    #[test]
+    fn portainer_mode_needs_the_docker_runtime() {
+        let p = portainer(PORTAINER_TABLE, &[]).unwrap();
+        let nerdctl = RuntimeSettings {
+            runtime: Runtime::Nerdctl,
+            ..RuntimeSettings::default()
+        };
+        let err = check_portainer_runtime(&nerdctl, p.as_ref())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Portainer mode needs the docker runtime, but runtime is nerdctl"),
+            "{err}"
+        );
+        assert!(err.contains("[portainer]"), "{err}");
+        check_portainer_runtime(&RuntimeSettings::default(), p.as_ref()).unwrap();
+        check_portainer_runtime(&nerdctl, None).unwrap();
     }
 
     /// A complete file table resolves with the default deploy timeout.

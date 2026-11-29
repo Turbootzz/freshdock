@@ -20,6 +20,7 @@ inspect request bodies, so it cannot allow "update containers" without also allo
 |---|---|
 | Portainer CE or BE | Git stacks with a GitOps webhook work on CE (verified on 2.45.4). Editor-stack webhooks, container webhooks and the Read-only role are BE features; the free BE license (up to 3 nodes) is enough. |
 | A Docker standalone environment, not Edge | Swarm, Kubernetes and Edge environments are not supported. |
+| The `docker` runtime | `runtime = "nerdctl"` together with a `[portainer]` config is a startup error. |
 | One freshdock per environment | `endpoint_id` must be the Portainer environment of the Docker host freshdock watches. |
 | An API key of a user with access to the environment | On BE, a user with the Read-only role. The user must see the stacks, containers and webhooks that should auto-update. freshdock warns at startup when the endpoint is missing or hidden from the key, or no stack is visible. |
 

@@ -117,7 +117,7 @@ same old image for months.
 | | |
 |---|---|
 | Turn it on | `FRESHDOCK_STALE_DAYS=60` or `[settings] stale_days = 60`. Unset or `0` is off. |
-| What is measured | The build date (`Created`) of the image the container runs, read from the local daemon. Nothing is fetched from a registry. |
+| What is measured | The build date (`Created`) of the image the container runs, read from the local daemon (on nerdctl, from the image config with `ctr`). Nothing is fetched from a registry. |
 | Who is checked | Every enabled container whose mode is not `off`: `live`, `watch`, the calendar modes, and digest-pinned containers alike. Under `watch_all`, freshdock's own container is skipped unless labelled explicitly. |
 | Per container | `freshdock.stale-days=<days>` overrides the fleet threshold, or turns the check on for that container alone. `freshdock.stale-days=0` or `freshdock.notify=false` excludes it. An invalid value turns the check off for that container and logs one warning; updates are unaffected. |
 | Cadence | At most one sweep an hour, right after a scheduler tick, so a container updated in that tick is judged on its new image. |

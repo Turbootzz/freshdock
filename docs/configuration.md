@@ -155,6 +155,9 @@ by `_`.
 | `FRESHDOCK_NOTIFY_ALL` | `[settings] notify_all` | `true`/`false`/`1`/`0`, case-insensitive. Every enabled container notifies unless it sets `freshdock.notify=false`. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `FRESHDOCK_COMPOSE_AWARE` | `[settings] compose_aware` | `true`/`false`/`1`/`0`, case-insensitive. On by default. Rolls a Compose project out as one unit. See [Compose projects](compose.md). |
 | `FRESHDOCK_ONE_SHOT_TIMEOUT` | `[settings] one_shot_timeout` | Whole number of seconds a compose one-shot may run before the rollout gives up. Default `600`. An invalid value warns and the file value applies. |
+| `FRESHDOCK_RUNTIME` | `[settings] runtime` | `docker` (default) or `nerdctl`, case-insensitive. An invalid value stops freshdock at startup, naming the setting. See [nerdctl](deployment.md#with-nerdctl-containerd). |
+| `FRESHDOCK_NERDCTL_PATH` | `[settings] nerdctl_path` | The nerdctl binary. Default: `nerdctl` on `PATH`. Only read when the runtime is `nerdctl`. |
+| `FRESHDOCK_CONTAINERD_NAMESPACE` | `[settings] containerd_namespace` | The containerd namespace nerdctl works in. Default `default`, as for nerdctl itself. |
 | `FRESHDOCK_STALE_DAYS` | `[settings] stale_days` | Whole number of days. Unset or `0` is off. An invalid value warns and the file value applies. See [stale image alerts](scheduling.md#stale-image-alerts). |
 | `FRESHDOCK_STALE_REMINDER_DAYS` | `[settings] stale_reminder_days` | Whole number of days between two stale alerts for one container, at least `1`. Default `7`. An invalid value (or `0`) warns and the file value applies. |
 | `FRESHDOCK_CLEANUP` | `[settings] cleanup` | `true`/`false`/`1`/`0`, case-insensitive. An invalid value warns and the file value applies. |
@@ -221,6 +224,9 @@ one_shot_timeout = 600     # seconds a compose one-shot may run before the rollo
 stale_reminder_days = 7    # repeat a stale alert at most this often per container
 cleanup          = false   # remove the replaced image after a healthy update
 prune_dangling   = false   # daemon-wide dangling-image prune after each update (no per-container label)
+runtime          = "docker" # or "nerdctl": containerd through the nerdctl CLI (rootful only)
+nerdctl_path     = "nerdctl" # the nerdctl binary, when runtime = "nerdctl"
+containerd_namespace = "default" # the containerd namespace nerdctl works in
 ```
 
 | Key | Env var | Type | Default | Notes |
@@ -234,6 +240,9 @@ prune_dangling   = false   # daemon-wide dangling-image prune after each update 
 | `stale_reminder_days` | `FRESHDOCK_STALE_REMINDER_DAYS` | integer (days) | `7` | Minimum days between two stale alerts for one container. `0` warns and uses `7`. |
 | `cleanup` | `FRESHDOCK_CLEANUP` | bool | `false` | Default for `freshdock.cleanup`. Best-effort; a shared image in use elsewhere is kept, and a cleanup failure never fails the update. |
 | `prune_dangling` | `FRESHDOCK_PRUNE_DANGLING` | bool | `false` | Daemon-wide; prunes untagged images after a success. Best-effort. No per-container label. |
+| `runtime` | `FRESHDOCK_RUNTIME` | `docker` or `nerdctl` | `docker` | `docker` talks to the Docker API (Docker, or Podman's compatible socket). `nerdctl` drives containerd through the nerdctl CLI and turns `compose_aware` off. [Portainer mode](portainer.md) needs `docker`. See [nerdctl](deployment.md#with-nerdctl-containerd). |
+| `nerdctl_path` | `FRESHDOCK_NERDCTL_PATH` | string (path) | `nerdctl` | The nerdctl binary, looked up on `PATH` unless a path is given. |
+| `containerd_namespace` | `FRESHDOCK_CONTAINERD_NAMESPACE` | string | `default` | The containerd namespace to manage. freshdock sees only containers in this namespace. |
 
 ### `[registry.<name>]`
 

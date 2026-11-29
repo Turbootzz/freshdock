@@ -236,8 +236,8 @@ mod tests {
     use super::*;
     use crate::docker::DockerError;
     use crate::docker::check::{ContainerImage, LocalImage};
+    use crate::docker::container::ContainerInfo;
     use async_trait::async_trait;
-    use bollard::models::ContainerSummary;
     use chrono::TimeZone;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -268,8 +268,8 @@ mod tests {
     const ENABLED: &[(&str, &str)] = &[("freshdock.enable", "true")];
 
     /// A running container on `image_id`, listed as `nginx:1.19`.
-    fn running(name: &str, image_id: &str, labels: &[(&str, &str)]) -> ContainerSummary {
-        ContainerSummary {
+    fn running(name: &str, image_id: &str, labels: &[(&str, &str)]) -> ContainerInfo {
+        ContainerInfo {
             names: Some(vec![format!("/{name}")]),
             id: Some(format!("id-{name}")),
             image: Some("nginx:1.19".to_owned()),
@@ -287,7 +287,7 @@ mod tests {
     /// Serves a container list and image build dates, counting both calls.
     #[derive(Default)]
     struct FakeDocker {
-        containers: Mutex<Vec<ContainerSummary>>,
+        containers: Mutex<Vec<ContainerInfo>>,
         created: HashMap<String, DateTime<Utc>>,
         failing_images: HashSet<String>,
         list_fails: bool,
@@ -297,7 +297,7 @@ mod tests {
 
     impl FakeDocker {
         /// A daemon running `containers`.
-        fn new(containers: Vec<ContainerSummary>) -> Self {
+        fn new(containers: Vec<ContainerInfo>) -> Self {
             Self {
                 containers: Mutex::new(containers),
                 ..Default::default()
@@ -314,7 +314,7 @@ mod tests {
             self
         }
         /// Replace the running list between sweeps.
-        fn set_containers(&self, containers: Vec<ContainerSummary>) {
+        fn set_containers(&self, containers: Vec<ContainerInfo>) {
             *self.containers.lock().unwrap() = containers;
         }
         /// How many times the container list was fetched.
@@ -334,7 +334,7 @@ mod tests {
 
     #[async_trait]
     impl DockerCheck for FakeDocker {
-        async fn list_running(&self) -> Result<Vec<ContainerSummary>, DockerError> {
+        async fn list_running(&self) -> Result<Vec<ContainerInfo>, DockerError> {
             self.lists.fetch_add(1, Ordering::SeqCst);
             if self.list_fails {
                 return Err(err());
@@ -598,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn watch_all_never_reports_freshdocks_own_container() {
         const OWN_ID: &str = "abc123def4567890abc123def4567890abc123def4567890abc123def4567890";
-        let own = |labels: &[(&str, &str)]| ContainerSummary {
+        let own = |labels: &[(&str, &str)]| ContainerInfo {
             id: Some(OWN_ID.to_owned()),
             ..running("freshdock", IMG_A, labels)
         };
