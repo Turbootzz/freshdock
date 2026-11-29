@@ -1306,6 +1306,16 @@ mod tests {
     /// Like [`one_tick`] but with a caller-supplied dispatcher, for asserting
     /// which notifications a tick produces.
     async fn one_tick_with(node: &FakeNode, reg: &FakeRegistry, dispatcher: &Dispatcher) {
+        one_tick_notifying(node, reg, dispatcher, ResolvedSettings::default()).await;
+    }
+
+    /// Like [`one_tick_with`] but with caller-supplied settings.
+    async fn one_tick_notifying(
+        node: &FakeNode,
+        reg: &FakeRegistry,
+        dispatcher: &Dispatcher,
+        settings: ResolvedSettings,
+    ) {
         let (_tx, rx) = watch::channel(false);
         let mut states = HashMap::new();
         run_tick(
@@ -1319,7 +1329,7 @@ mod tests {
             &mut HashMap::new(),
             &rx,
             dispatcher,
-            ResolvedSettings::default(),
+            settings,
         )
         .await;
     }
@@ -2564,6 +2574,86 @@ mod tests {
             .await;
 
         let node = FakeNode::new(notifying_container("watch", false), DIG_A);
+        let reg = FakeRegistry::new(DIG_B);
+        one_tick_with(&node, &reg, &webhook_dispatcher(server.uri())).await;
+    }
+
+    // --- notify_all (issue #110) ---
+
+    /// A mock server expecting exactly `count` `available` notifications for
+    /// `web` and no other POST.
+    async fn available_server(count: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .and(body_partial_json(
+                json!({"event": "available", "container": "web"}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(count)
+            .mount(&server)
+            .await;
+        Mock::given(wm_method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .with_priority(10)
+            .expect(0)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `web` in watch mode, enabled by label, with no notify label.
+    fn enabled_watch_container() -> Vec<ContainerSummary> {
+        vec![summary(
+            "web",
+            "alpine:3.19",
+            &[("freshdock.enable", "true"), ("freshdock.mode", "watch")],
+        )]
+    }
+
+    /// Settings with `notify_all` on.
+    fn notify_all_settings() -> ResolvedSettings {
+        ResolvedSettings {
+            notify_all: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_all_notifies_an_enabled_container_without_the_label() {
+        let server = available_server(1).await;
+        let node = FakeNode::new(enabled_watch_container(), DIG_A);
+        let reg = FakeRegistry::new(DIG_B);
+        let dispatcher = webhook_dispatcher(server.uri());
+        one_tick_notifying(&node, &reg, &dispatcher, notify_all_settings()).await;
+    }
+
+    #[tokio::test]
+    async fn notify_all_respects_a_notify_false_label() {
+        let server = available_server(0).await;
+        let node = FakeNode::new(notifying_container("watch", false), DIG_A);
+        let reg = FakeRegistry::new(DIG_B);
+        let dispatcher = webhook_dispatcher(server.uri());
+        one_tick_notifying(&node, &reg, &dispatcher, notify_all_settings()).await;
+    }
+
+    #[tokio::test]
+    async fn notify_all_with_watch_all_notifies_an_unlabelled_container() {
+        let server = available_server(1).await;
+        let node = FakeNode::new(vec![summary("web", "alpine:3.19", &[])], DIG_A);
+        let reg = FakeRegistry::new(DIG_B);
+        let settings = ResolvedSettings {
+            watch_all: true,
+            notify_all: true,
+            ..Default::default()
+        };
+        one_tick_notifying(&node, &reg, &webhook_dispatcher(server.uri()), settings).await;
+        assert_eq!(node.creates(), 0, "watch_all alone stays in watch mode");
+    }
+
+    #[tokio::test]
+    async fn without_notify_all_an_unlabelled_notify_stays_silent() {
+        let server = available_server(0).await;
+        let node = FakeNode::new(enabled_watch_container(), DIG_A);
         let reg = FakeRegistry::new(DIG_B);
         one_tick_with(&node, &reg, &webhook_dispatcher(server.uri())).await;
     }

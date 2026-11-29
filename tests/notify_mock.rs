@@ -10,12 +10,14 @@ use std::collections::HashMap;
 
 use freshdock::config::{NotificationConfig, NotificationTarget, Secret};
 use freshdock::notify::discord::DiscordNotifier;
+use freshdock::notify::gotify::GotifyNotifier;
+use freshdock::notify::slack::SlackNotifier;
 use freshdock::notify::telegram::TelegramNotifier;
 use freshdock::notify::webhook::WebhookNotifier;
 use freshdock::notify::{Dispatcher, Notifier, NotifyError, NotifyEvent};
 use freshdock::rollback::RollbackReason;
 use serde_json::json;
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn succeeded() -> NotifyEvent {
@@ -243,4 +245,175 @@ async fn a_bad_target_is_skipped_and_a_good_one_still_fires() {
     );
     dispatcher.dispatch(&succeeded()).await;
     // `good` is asserted via .expect(1) on drop; `broken` never sent (no server).
+}
+
+/// A Gotify notifier aimed at `base` with a fixed test token.
+fn gotify(base: &str, priority: Option<u8>) -> GotifyNotifier {
+    GotifyNotifier::new("push", base, &Secret::new("AppToken.123"), priority)
+        .expect("a valid gotify target")
+}
+
+#[tokio::test]
+async fn gotify_posts_to_message_with_the_key_header() {
+    let server = MockServer::start().await;
+    let msg = failed().render();
+    Mock::given(method("POST"))
+        .and(path("/message"))
+        .and(header("x-gotify-key", "AppToken.123"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(
+            json!({ "title": msg.title, "message": msg.body, "priority": 8 }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    gotify(&server.uri(), Some(8))
+        .send(&msg)
+        .await
+        .expect("gotify send should succeed");
+}
+
+#[tokio::test]
+async fn gotify_omits_priority_when_unset() {
+    let server = MockServer::start().await;
+    let msg = succeeded().render();
+    Mock::given(method("POST"))
+        .and(path("/message"))
+        .and(body_json(
+            json!({ "title": msg.title, "message": msg.body }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    gotify(&server.uri(), None)
+        .send(&msg)
+        .await
+        .expect("gotify send should succeed");
+}
+
+#[tokio::test]
+async fn gotify_honours_a_base_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gotify/message"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    gotify(&format!("{}/gotify/", server.uri()), None)
+        .send(&succeeded().render())
+        .await
+        .expect("gotify send should succeed");
+}
+
+#[tokio::test]
+async fn gotify_unauthorized_is_a_typed_status_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+
+    let err = gotify(&server.uri(), None)
+        .send(&succeeded().render())
+        .await
+        .expect_err("a 401 must be an error");
+    assert!(
+        matches!(err, NotifyError::Status(s) if s.as_u16() == 401),
+        "expected NotifyError::Status(401), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn gotify_does_not_follow_a_redirect() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/message"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/elsewhere/message"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/elsewhere/message"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let err = gotify(&server.uri(), None)
+        .send(&succeeded().render())
+        .await
+        .expect_err("a redirect must not be followed");
+    assert!(
+        matches!(err, NotifyError::Status(s) if s.as_u16() == 307),
+        "expected NotifyError::Status(307), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn slack_posts_mrkdwn_text() {
+    let server = MockServer::start().await;
+    let msg = succeeded().render();
+    Mock::given(method("POST"))
+        .and(path("/services/T0/B0/X0"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(
+            json!({ "text": format!("*{}*\n{}", msg.title, msg.body) }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    SlackNotifier::new(
+        "team",
+        format!("{}/services/T0/B0/X0", server.uri()),
+        freshdock::http::client().expect("http client"),
+    )
+    .send(&msg)
+    .await
+    .expect("slack send should succeed");
+}
+
+#[tokio::test]
+async fn a_transport_error_never_leaks_the_slack_webhook_url() {
+    let err = SlackNotifier::new(
+        "team",
+        "http://127.0.0.1:1/services/T0/B0/SUPERSECRETHOOK",
+        freshdock::http::client().expect("http client"),
+    )
+    .send(&succeeded().render())
+    .await
+    .expect_err("connect to a closed port must fail");
+    let shown = format!("{err} {err:?}");
+    assert!(
+        !shown.contains("SUPERSECRETHOOK"),
+        "webhook leaked into the error: {shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_transport_error_never_leaks_the_gotify_token() {
+    let err = GotifyNotifier::new(
+        "push",
+        "http://proxyuser:PROXYSECRET@127.0.0.1:1",
+        &Secret::new("SUPERSECRETAPPTOKEN"),
+        None,
+    )
+    .expect("a valid gotify target")
+    .send(&succeeded().render())
+    .await
+    .expect_err("connect to a closed port must fail");
+    let shown = format!("{err} {err:?}");
+    for secret in ["SUPERSECRETAPPTOKEN", "PROXYSECRET"] {
+        assert!(
+            !shown.contains(secret),
+            "secret leaked into the error: {shown}"
+        );
+    }
 }

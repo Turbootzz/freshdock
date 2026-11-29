@@ -40,6 +40,9 @@ pub async fn run(
     // backends. A target that fails to build is skipped with a WARN.
     let dispatcher = Dispatcher::from_config(notifications, client);
     dispatcher.log_configured();
+    if settings.notify_all && dispatcher.is_empty() {
+        warn!("notify_all is on but no notification target is configured");
+    }
 
     // `tokio::time::interval` panics on a zero period, and a poll interval below
     // the tick can never be honoured (due is evaluated once per tick), so clamp:

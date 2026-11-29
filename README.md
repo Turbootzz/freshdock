@@ -32,7 +32,7 @@ with a dead service.
 | **Health-gated rollback** | A container counts as updated only after its healthcheck passes, or after a grace period if it has none. If the new image fails to come up, the previous container is restored and you are notified. |
 | **Per-container modes** | Drive each container with Docker labels: `live`, `nightly`, `weekly`, `monthly`, `watch`, `off`. Mix them freely on one daemon. |
 | **Five registries** | Docker Hub, GHCR, Quay.io, lscr.io, and any OCI bearer-token registry, anonymous or authenticated. |
-| **Four notifiers** | Webhook, Discord, Telegram, and SMTP, each subscribable to the events it cares about. |
+| **Six notifiers** | Webhook, Discord, Telegram, SMTP, Gotify, and Slack, each subscribable to the events it cares about. `FRESHDOCK_NOTIFY_ALL=true` turns them on for every enabled container. |
 | **Lifecycle hooks** | Run commands inside the container around an update. A pre-update hook can veto or defer (exit 75); a post-update hook handles maintenance like cache clears. |
 | **Compose-aware rollouts** | A Compose project updates as one unit: the one-shot `migrate` service your app waits on is re-run before the new code starts, and a failed migration aborts the rollout. Read from Compose's own labels, no compose file needed. |
 | **VPN stacks survive updates** | Containers routed through another container's network (`network_mode: container:X`, the gluetun pattern) are re-attached after that container updates instead of being left offline. |
@@ -124,7 +124,7 @@ Full label vocabulary and cron syntax:
 | [CLI reference](https://turbootzz.github.io/freshdock/cli-reference.html) | `check`, `recreate`, `run`, and all flags. |
 | [Scheduling & modes](https://turbootzz.github.io/freshdock/scheduling.html) | Update modes and cron syntax. |
 | [Compose projects](https://turbootzz.github.io/freshdock/compose.html) | A stack updated as one unit: one-shot migrations, `depends_on` ordering. |
-| [Notifications](https://turbootzz.github.io/freshdock/notifications.html) | Webhook, Discord, Telegram, SMTP. |
+| [Notifications](https://turbootzz.github.io/freshdock/notifications.html) | Webhook, Discord, Telegram, SMTP, Gotify, Slack. |
 | [Health & rollback](https://turbootzz.github.io/freshdock/health-and-rollback.html) | The recreate lifecycle and image cleanup. |
 | [Lifecycle hooks](https://turbootzz.github.io/freshdock/lifecycle-hooks.html) | Pre-update and post-update commands. |
 | [Registry auth](https://turbootzz.github.io/freshdock/registry-auth.html) | Private registries and credentials. |
