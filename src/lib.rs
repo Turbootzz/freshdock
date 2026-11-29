@@ -15,4 +15,5 @@ pub mod rollback;
 pub mod rollout;
 pub mod scheduler;
 pub mod selfid;
+pub mod stale;
 pub mod updater;

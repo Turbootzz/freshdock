@@ -45,6 +45,8 @@ pub enum Trigger {
     Succeeded,
     /// A recreate failed its health gate and was rolled back.
     Failed,
+    /// A running image is older than its stale threshold (issue #112).
+    Stale,
 }
 
 impl Trigger {
@@ -54,6 +56,7 @@ impl Trigger {
             Trigger::Available => "available",
             Trigger::Succeeded => "succeeded",
             Trigger::Failed => "failed",
+            Trigger::Stale => "stale",
         }
     }
 
@@ -64,16 +67,34 @@ impl Trigger {
             "available" => Ok(Trigger::Available),
             "succeeded" => Ok(Trigger::Succeeded),
             "failed" => Ok(Trigger::Failed),
+            "stale" => Ok(Trigger::Stale),
             other => Err(other.to_string()),
         }
     }
 
     /// Every trigger — the default subscription when a target omits `triggers`.
     pub fn all() -> HashSet<Trigger> {
-        [Trigger::Available, Trigger::Succeeded, Trigger::Failed]
-            .into_iter()
-            .collect()
+        [
+            Trigger::Available,
+            Trigger::Succeeded,
+            Trigger::Failed,
+            Trigger::Stale,
+        ]
+        .into_iter()
+        .collect()
     }
+}
+
+/// One container in a stale-image digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleImage {
+    pub container: String,
+    /// The reference the container runs, for display.
+    pub image: String,
+    /// The image's build date (UTC).
+    pub built: chrono::NaiveDate,
+    pub age_days: i64,
+    pub threshold_days: u32,
 }
 
 /// A notifiable lifecycle event with everything needed to render every backend.
@@ -109,6 +130,8 @@ pub enum NotifyEvent {
         /// Containers it had planned to update and did not complete.
         remaining: Vec<String>,
     },
+    /// Running images past their stale threshold, one digest per sweep.
+    StaleImages { images: Vec<StaleImage> },
 }
 
 impl NotifyEvent {
@@ -119,16 +142,23 @@ impl NotifyEvent {
             NotifyEvent::UpdateFailed { .. } | NotifyEvent::RolloutAborted { .. } => {
                 Trigger::Failed
             }
+            NotifyEvent::StaleImages { .. } => Trigger::Stale,
         }
     }
 
-    /// The subject of the event; for a rollout that is the project name.
-    pub fn container(&self) -> &str {
+    /// The subject of the event: the project for a rollout, a comma list of
+    /// container names for a stale digest.
+    pub fn container(&self) -> String {
         match self {
             NotifyEvent::UpdateAvailable { container, .. }
             | NotifyEvent::UpdateSucceeded { container, .. }
-            | NotifyEvent::UpdateFailed { container, .. } => container,
-            NotifyEvent::RolloutAborted { project, .. } => project,
+            | NotifyEvent::UpdateFailed { container, .. } => container.clone(),
+            NotifyEvent::RolloutAborted { project, .. } => project.clone(),
+            NotifyEvent::StaleImages { images } => images
+                .iter()
+                .map(|i| i.container.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
         }
     }
 
@@ -189,14 +219,41 @@ impl NotifyEvent {
                     name_list(remaining)
                 ),
             ),
+            NotifyEvent::StaleImages { images } => stale_text(images),
         };
         RenderedMessage {
             title,
             body,
             trigger: self.trigger(),
-            container: self.container().to_string(),
+            container: self.container(),
         }
     }
+}
+
+/// Title and body for a stale-image digest.
+fn stale_text(images: &[StaleImage]) -> (String, String) {
+    let (title, lead, tail) = match images {
+        [one] => (
+            format!("Stale image: {}", one.container),
+            "This running container uses an image older than its threshold:",
+            "Update or replace it, or set freshdock.stale-days=0 on the container to stop these reminders.",
+        ),
+        _ => (
+            format!("Stale images: {} containers", images.len()),
+            "These running containers use an image older than their threshold:",
+            "Update or replace them, or set freshdock.stale-days=0 on a container to stop these reminders.",
+        ),
+    };
+    let mut body = lead.to_owned();
+    for i in images {
+        body.push_str(&format!(
+            "\n- {}: {}, built {} ({} days ago, threshold {})",
+            i.container, i.image, i.built, i.age_days, i.threshold_days
+        ));
+    }
+    body.push('\n');
+    body.push_str(tail);
+    (title, body)
 }
 
 /// Render a container list for a message body, or `none` when it is empty.
@@ -209,8 +266,8 @@ fn name_list(names: &[String]) -> String {
 }
 
 /// Resolve a target's `triggers` config into a subscription set. Omitted
-/// (`None`) subscribes to all three; an unknown token fails with the target
-/// named so the operator can find it.
+/// (`None`) subscribes to every trigger; an unknown token fails with the
+/// target named so the operator can find it.
 fn parse_triggers(
     name: &str,
     triggers: Option<Vec<String>>,
@@ -223,7 +280,7 @@ fn parse_triggers(
                 Trigger::parse(t).map_err(|bad| NotifyError::Config {
                     name: name.to_string(),
                     reason: format!(
-                        "unknown trigger `{bad}` (expected available, succeeded, or failed)"
+                        "unknown trigger `{bad}` (expected available, succeeded, failed, or stale)"
                     ),
                 })
             })
@@ -658,7 +715,12 @@ mod tests {
 
     #[test]
     fn trigger_parse_roundtrips_and_rejects_junk() {
-        for t in [Trigger::Available, Trigger::Succeeded, Trigger::Failed] {
+        for t in [
+            Trigger::Available,
+            Trigger::Succeeded,
+            Trigger::Failed,
+            Trigger::Stale,
+        ] {
             assert_eq!(Trigger::parse(t.as_str()), Ok(t));
         }
         assert_eq!(Trigger::parse("  FAILED "), Ok(Trigger::Failed));
@@ -722,6 +784,78 @@ mod tests {
         assert!(r.body.contains("Updated before stopping: none"));
     }
 
+    /// One stale image entry with fixed dates.
+    fn stale_image(container: &str, image: &str) -> StaleImage {
+        StaleImage {
+            container: container.into(),
+            image: image.into(),
+            built: chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            age_days: 273,
+            threshold_days: 60,
+        }
+    }
+
+    #[test]
+    fn a_single_stale_image_renders_with_its_name_in_the_title() {
+        let event = NotifyEvent::StaleImages {
+            images: vec![stale_image("web", "nginx:1.19")],
+        };
+        assert_eq!(event.trigger(), Trigger::Stale);
+        assert_eq!(event.container(), "web");
+
+        let r = event.render();
+        assert_eq!(r.title, "Stale image: web");
+        assert_eq!(r.container, "web");
+        assert!(
+            r.body
+                .contains("- web: nginx:1.19, built 2026-03-01 (273 days ago, threshold 60)"),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("freshdock.stale-days=0"), "{}", r.body);
+        assert!(r.body.is_ascii(), "{}", r.body);
+    }
+
+    #[test]
+    fn several_stale_images_render_as_one_digest() {
+        let event = NotifyEvent::StaleImages {
+            images: vec![
+                stale_image("api", "app:2"),
+                stale_image("db", "postgres:13"),
+                stale_image("web", "nginx:1.19"),
+            ],
+        };
+        assert_eq!(event.container(), "api,db,web");
+
+        let r = event.render();
+        assert_eq!(r.title, "Stale images: 3 containers");
+        let lines: Vec<&str> = r.body.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(lines.len(), 3, "{}", r.body);
+        assert!(lines[0].starts_with("- api: app:2"), "{}", r.body);
+        assert!(lines[2].starts_with("- web: nginx:1.19"), "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn a_target_subscribed_to_stale_only_receives_stale() {
+        let (stale_only, seen, calls) = RecordingNotifier::new("audit");
+        let d = Dispatcher::from_targets(vec![target(
+            [Trigger::Stale].into_iter().collect(),
+            stale_only,
+        )]);
+
+        for event in [available(), succeeded(), failed()] {
+            d.dispatch(&event).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        d.dispatch(&NotifyEvent::StaleImages {
+            images: vec![stale_image("web", "nginx:1.19")],
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.lock().unwrap()[0].trigger, Trigger::Stale);
+    }
+
     #[tokio::test]
     async fn empty_dispatcher_is_a_noop() {
         Dispatcher::noop().dispatch(&succeeded()).await; // must not panic
@@ -780,8 +914,21 @@ mod tests {
     }
 
     #[test]
-    fn omitted_triggers_subscribe_to_all_three() {
-        assert_eq!(parse_triggers("x", None).unwrap(), Trigger::all());
+    fn omitted_triggers_subscribe_to_all_four() {
+        let all = parse_triggers("x", None).unwrap();
+        assert_eq!(all, Trigger::all());
+        assert_eq!(all.len(), 4);
+        assert!(all.contains(&Trigger::Stale));
+    }
+
+    #[test]
+    fn an_unknown_trigger_names_all_four_choices() {
+        let err = parse_triggers("x", Some(vec!["stael".into()])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected available, succeeded, failed, or stale"),
+            "{err}"
+        );
     }
 
     #[test]

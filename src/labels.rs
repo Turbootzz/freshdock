@@ -48,6 +48,8 @@ pub struct Policy {
     pub hooks: LifecycleHooks,
     /// Enablement came from `watch_all`, not from any label (issue #79).
     pub auto_enabled: bool,
+    /// Stale-image threshold in days (issue #112); `None` is off.
+    pub stale_days: Option<u32>,
 }
 
 /// A single lifecycle hook: a command exec'd inside the container via
@@ -101,6 +103,8 @@ pub struct PolicyDefaults {
     pub watch_all: bool,
     /// Default for `freshdock.notify` on an enabled container (issue #110).
     pub notify_all: bool,
+    /// Default for `freshdock.stale-days`.
+    pub stale_days: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +119,10 @@ pub enum LabelError {
         "invalid value for label `{key}`: `{value}` (expected a whole number of seconds, 0 for no timeout)"
     )]
     InvalidTimeout { key: String, value: String },
+    #[error(
+        "invalid value for label `{key}`: `{value}` (expected a whole number of days, 0 to disable)"
+    )]
+    InvalidDays { key: String, value: String },
 }
 
 pub fn parse_policy(
@@ -142,6 +150,7 @@ pub fn parse_policy(
             cleanup: false,
             hooks: LifecycleHooks::default(),
             auto_enabled: false,
+            stale_days: None,
         });
     }
 
@@ -186,6 +195,11 @@ pub fn parse_policy(
         )?,
     };
 
+    let stale_days = match labels.get("freshdock.stale-days") {
+        None => defaults.stale_days,
+        Some(v) => parse_days("freshdock.stale-days", v)?,
+    };
+
     Ok(Policy {
         enabled,
         mode,
@@ -194,7 +208,20 @@ pub fn parse_policy(
         cleanup,
         hooks,
         auto_enabled,
+        stale_days,
     })
+}
+
+/// Parse a whole number of days, `0` meaning off.
+fn parse_days(key: &str, value: &str) -> Result<Option<u32>, LabelError> {
+    match value.trim().parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(n) => Ok(Some(n)),
+        Err(_) => Err(LabelError::InvalidDays {
+            key: key.to_string(),
+            value: value.to_string(),
+        }),
+    }
 }
 
 /// The timeout labels are validated even when no command is set — a dangling
@@ -1075,6 +1102,91 @@ mod tests {
         .unwrap();
         assert!(p.enabled);
         assert!(!p.auto_enabled);
+    }
+
+    // --- stale image threshold (issue #112) ---
+
+    /// Defaults with a fleet-wide stale threshold of `days`.
+    fn stale_fleet(days: u32) -> PolicyDefaults {
+        PolicyDefaults {
+            stale_days: Some(days),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_days_label_overrides_the_fleet_default() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", "30")]),
+            stale_fleet(60),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, Some(30));
+    }
+
+    #[test]
+    fn absent_stale_days_label_inherits_the_fleet_default() {
+        let p = parse_policy(&labels(&[("freshdock.enable", "true")]), stale_fleet(60)).unwrap();
+        assert_eq!(p.stale_days, Some(60));
+
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, None, "no fleet setting, no label: off");
+    }
+
+    #[test]
+    fn stale_days_zero_excludes_the_container() {
+        let p = parse_policy(
+            &labels(&[
+                ("freshdock.enable", "true"),
+                ("freshdock.stale-days", " 0 "),
+            ]),
+            stale_fleet(60),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, None);
+    }
+
+    #[test]
+    fn stale_days_label_enables_the_check_without_a_fleet_default() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", "90")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, Some(90));
+    }
+
+    #[test]
+    fn invalid_stale_days_is_an_error() {
+        for bad in ["banana", "-1", "1.5"] {
+            let err = parse_policy(
+                &labels(&[("freshdock.enable", "true"), ("freshdock.stale-days", bad)]),
+                PolicyDefaults::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LabelError::InvalidDays { ref key, ref value }
+                    if key == "freshdock.stale-days" && value == bad),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_container_has_no_stale_threshold() {
+        let p = parse_policy(
+            &labels(&[
+                ("freshdock.enable", "false"),
+                ("freshdock.stale-days", "30"),
+            ]),
+            stale_fleet(60),
+        )
+        .unwrap();
+        assert_eq!(p.stale_days, None);
     }
 
     #[test]

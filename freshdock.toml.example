@@ -15,7 +15,8 @@
 # ── Fleet-wide defaults ──────────────────────────────────────────────────────
 # Env alternatives: FRESHDOCK_DEFAULT_MODE, FRESHDOCK_WATCH_ALL,
 # FRESHDOCK_NOTIFY_ALL, FRESHDOCK_COMPOSE_AWARE, FRESHDOCK_ONE_SHOT_TIMEOUT,
-# FRESHDOCK_CLEANUP, FRESHDOCK_PRUNE_DANGLING (env wins over the file).
+# FRESHDOCK_STALE_DAYS, FRESHDOCK_STALE_REMINDER_DAYS, FRESHDOCK_CLEANUP,
+# FRESHDOCK_PRUNE_DANGLING (env wins over the file).
 
 # [settings]
 # default_mode     = "watch" # mode for enabled containers without a freshdock.mode
@@ -26,6 +27,9 @@
 #                            # it sets freshdock.notify=false
 # compose_aware    = true    # roll a Compose project out as one unit
 # one_shot_timeout = 600     # seconds a compose one-shot may run before the rollout gives up
+# stale_days       = 60      # alert when a running image is this many days old; unset = off;
+#                            # per-container override: freshdock.stale-days label (0 excludes)
+# stale_reminder_days = 7    # repeat a stale alert at most this often per container
 # cleanup          = false   # remove the replaced image after a healthy update;
 #                            # per-container override: freshdock.cleanup label
 # prune_dangling   = false   # daemon-wide dangling-image prune after each success
@@ -48,7 +52,7 @@
 
 # ── Notification targets ─────────────────────────────────────────────────────
 # One table per target, selected by `type`. `triggers` is an optional subset of
-# ["available", "succeeded", "failed"]; omit it to receive all three.
+# ["available", "succeeded", "failed", "stale"]; omit it to receive all four.
 # Secrets can stay out of the file: FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN (telegram),
 # FRESHDOCK_NOTIFY_<NAME>_PASSWORD (smtp), FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN (gotify).
 

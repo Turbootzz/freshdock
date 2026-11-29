@@ -1,10 +1,11 @@
 # Notifications
 
-The scheduler ([`freshdock run`](cli-reference.md#freshdock-run)) can notify you when
-an opted-in container (`freshdock.notify=true`, or every enabled container under
-[`notify_all`](#notifying-for-every-container)) reaches one of three events. Configure
-a target as a [`[notifications.<name>]`](configuration.md#notificationsname) table in
-`freshdock.toml`, or declare it entirely from the environment with a
+The scheduler ([`freshdock run`](cli-reference.md#freshdock-run)) can notify you about
+four events. The three update events need `freshdock.notify=true` on the container, or
+[`notify_all`](#notifying-for-every-container) for every enabled container;
+[stale image alerts](#stale-image-alerts) are switched on by their threshold instead.
+Configure a target as a [`[notifications.<name>]`](configuration.md#notificationsname)
+table in `freshdock.toml`, or declare it entirely from the environment with a
 [shoutrrr-style URL](#declaring-targets-from-the-environment).
 
 ## Events (triggers)
@@ -14,10 +15,30 @@ a target as a [`[notifications.<name>]`](configuration.md#notificationsname) tab
 | `available` | A newer image exists but was **not** applied. | `watch` |
 | `succeeded` | A recreate passed its [health gate](health-and-rollback.md). | `live` / `nightly` / `weekly` / `monthly` |
 | `failed` | A recreate failed health and was **rolled back**, or a [Compose rollout](compose.md#when-a-one-shot-fails) aborted on a failed one-shot (one event per project; `container` then names the project). | `live` / `nightly` / `weekly` / `monthly` |
+| `stale` | A running image is older than its [stale threshold](#stale-image-alerts). One message per sweep lists every container due a reminder; `container` is then a comma-separated list of names. | every mode except `off` |
 
-Each target may subscribe to a subset with `triggers = [...]`; omitting it (or `[]`)
-subscribes to all three. The failure message includes the reason (health-check
-timeout, or the container crashed before becoming healthy).
+Each target may subscribe to a subset with `triggers = [...]`. Omitting it subscribes
+to all four; `triggers = []` subscribes to none, which disables the target. The
+failure message includes the reason (health-check timeout, or the container crashed
+before becoming healthy).
+
+## Stale image alerts
+
+Off until you set a threshold. With `FRESHDOCK_STALE_DAYS=60` (or
+`[settings] stale_days = 60`), the daemon tells you when a running container's image
+was built 60 or more days ago: the forgotten deployment that never gets patched.
+
+| | |
+|---|---|
+| What is measured | The build date (`Created`) of the image the container runs, read locally. No registry traffic. |
+| Who is checked | Every enabled container whose mode is not `off`, including `watch` and digest-pinned ones. `freshdock.notify` is **not** needed. |
+| Per container | `freshdock.stale-days=<days>` overrides the fleet value, or enables the check on its own; `0` excludes the container. |
+| Batching | One message per sweep lists every container due a reminder. Sweeps run at most once an hour. |
+| Reminders | At most once every `stale_reminder_days` (default 7) per container. A restart of freshdock sends the current list once more. |
+| Routing | Subscribe a target with `triggers = ["stale"]` to send these somewhere of their own. |
+
+Details and a per-project override recipe are in
+[Scheduling: stale image alerts](scheduling.md#stale-image-alerts).
 
 Delivery is best-effort and non-fatal, so a broken notifier never blocks or rolls
 back an update. A successful send logs `notification sent` (with the target, trigger,
@@ -62,7 +83,8 @@ format differs.
 ### webhook
 
 A minimal, stable JSON object, `POST`ed so a receiver can route on `event` or
-`container` without parsing prose:
+`container` without parsing prose (for `stale`, `container` is a comma-separated
+list):
 
 ```json
 {
@@ -82,7 +104,8 @@ url  = "https://example.com/hooks/freshdock"
 ### Discord
 
 A single embed whose left-bar colour encodes severity (amber for `available`,
-green for `succeeded`, red for `failed`), with the title and body as the embed text.
+green for `succeeded`, red for `failed`, orange for `stale`), with the title and body
+as the embed text.
 
 ```toml
 [notifications.discord]
@@ -215,7 +238,7 @@ needs no `freshdock.toml`:
 | Env var | Value |
 |---|---|
 | `FRESHDOCK_NOTIFY_<NAME>_URL` | the target URL (schemes below) |
-| `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | optional comma list of `available,succeeded,failed`; defaults to all |
+| `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | optional comma list of `available,succeeded,failed,stale`; defaults to all |
 
 `<NAME>` is any label you choose; it appears only in logs. The scheme selects the
 backend:

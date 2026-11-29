@@ -65,6 +65,14 @@ pub async fn run(
         }
     }
 
+    if let Some(days) = settings.stale_days {
+        info!(
+            days,
+            reminder_days = settings.stale_reminder_days,
+            "stale image alerts enabled"
+        );
+    }
+
     let (tx, rx) = watch::channel(false);
     let mut deadline_rx = rx.clone();
     tokio::spawn(async move {
