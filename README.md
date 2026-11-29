@@ -8,12 +8,12 @@
 
 [![CI](https://github.com/Turbootzz/freshdock/actions/workflows/ci.yml/badge.svg)](https://github.com/Turbootzz/freshdock/actions/workflows/ci.yml)
 [![Crate](https://img.shields.io/crates/v/freshdock)](https://crates.io/crates/freshdock)
-[![docs](https://img.shields.io/badge/docs-guide-blue.svg)](https://turbootzz.github.io/freshdock/)
+[![docs](https://img.shields.io/badge/docs-guide-blue.svg)](https://docs.freshdock.dev/)
 [![GHCR image](https://img.shields.io/badge/ghcr.io-turbootzz%2Ffreshdock-2496ED.svg)](https://github.com/Turbootzz/freshdock/pkgs/container/freshdock)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-db61a2.svg?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Turbootzz)
 
-[Website](https://freshdock.dev) · [Quickstart](https://turbootzz.github.io/freshdock/quickstart.html) · [Docs](https://turbootzz.github.io/freshdock/) · [Configuration](https://turbootzz.github.io/freshdock/configuration.html) · [From Watchtower](https://turbootzz.github.io/freshdock/migrating-from-watchtower.html)
+[Website](https://freshdock.dev) · [Quickstart](https://docs.freshdock.dev/quickstart.html) · [Docs](https://docs.freshdock.dev/) · [Configuration](https://docs.freshdock.dev/configuration.html) · [From Watchtower](https://docs.freshdock.dev/migrating-from-watchtower.html)
 
 </div>
 
@@ -45,9 +45,9 @@ freshdock is opt-in: it ignores every container until you set `freshdock.enable=
 an enabled container with no explicit mode defaults to `watch` (detect and notify, never
 restart). One narrow exception: inside a Compose project, an unlabelled one-shot that
 another service waits on is re-run as part of the rollout. An explicit opt-out still
-wins. See [Compose projects](https://turbootzz.github.io/freshdock/compose.html). To
+wins. See [Compose projects](https://docs.freshdock.dev/compose.html). To
 include every container unless it opts out, see
-[watching every container](https://turbootzz.github.io/freshdock/configuration.html#watching-every-container).
+[watching every container](https://docs.freshdock.dev/configuration.html#watching-every-container).
 
 ## Quickstart
 
@@ -75,7 +75,7 @@ freshdock check    # read-only: which containers have updates available?
 
 To let it update something, switch to `freshdock.mode=nightly` and give the daemon a
 writable socket. Full walkthrough in the
-[Quickstart](https://turbootzz.github.io/freshdock/quickstart.html).
+[Quickstart](https://docs.freshdock.dev/quickstart.html).
 
 ## Install
 
@@ -113,26 +113,26 @@ Set the mode (and an optional cron override) with labels:
 ```
 
 Full label vocabulary and cron syntax:
-[Configuration](https://turbootzz.github.io/freshdock/configuration.html#labels) and
-[Scheduling](https://turbootzz.github.io/freshdock/scheduling.html).
+[Configuration](https://docs.freshdock.dev/configuration.html#labels) and
+[Scheduling](https://docs.freshdock.dev/scheduling.html).
 
 ## Documentation
 
 | | |
 |---|---|
-| [Quickstart](https://turbootzz.github.io/freshdock/quickstart.html) | Up and running in a minute. |
-| [Configuration](https://turbootzz.github.io/freshdock/configuration.html) | Every label, env var, and `freshdock.toml` table (the single source of truth). |
-| [CLI reference](https://turbootzz.github.io/freshdock/cli-reference.html) | `check`, `recreate`, `run`, and all flags. |
-| [Scheduling & modes](https://turbootzz.github.io/freshdock/scheduling.html) | Update modes and cron syntax. |
-| [Compose projects](https://turbootzz.github.io/freshdock/compose.html) | A stack updated as one unit: one-shot migrations, `depends_on` ordering. |
-| [Notifications](https://turbootzz.github.io/freshdock/notifications.html) | Webhook, Discord, Telegram, SMTP, Gotify, Slack. |
-| [Health & rollback](https://turbootzz.github.io/freshdock/health-and-rollback.html) | The recreate lifecycle and image cleanup. |
-| [Lifecycle hooks](https://turbootzz.github.io/freshdock/lifecycle-hooks.html) | Pre-update and post-update commands. |
-| [Registry auth](https://turbootzz.github.io/freshdock/registry-auth.html) | Private registries and credentials. |
-| [Deployment](https://turbootzz.github.io/freshdock/deployment.html) | Container, systemd, socket permissions, compatibility. |
-| [Troubleshooting](https://turbootzz.github.io/freshdock/troubleshooting.html) | Symptom-first fixes for common first-run issues. |
-| [Migrating from Watchtower](https://turbootzz.github.io/freshdock/migrating-from-watchtower.html) | Label/flag translation. |
-| [Architecture & roadmap](https://turbootzz.github.io/freshdock/PLAN.html) | Design, phases, goals, risks. |
+| [Quickstart](https://docs.freshdock.dev/quickstart.html) | Up and running in a minute. |
+| [Configuration](https://docs.freshdock.dev/configuration.html) | Every label, env var, and `freshdock.toml` table (the single source of truth). |
+| [CLI reference](https://docs.freshdock.dev/cli-reference.html) | `check`, `recreate`, `run`, and all flags. |
+| [Scheduling & modes](https://docs.freshdock.dev/scheduling.html) | Update modes and cron syntax. |
+| [Compose projects](https://docs.freshdock.dev/compose.html) | A stack updated as one unit: one-shot migrations, `depends_on` ordering. |
+| [Notifications](https://docs.freshdock.dev/notifications.html) | Webhook, Discord, Telegram, SMTP, Gotify, Slack. |
+| [Health & rollback](https://docs.freshdock.dev/health-and-rollback.html) | The recreate lifecycle and image cleanup. |
+| [Lifecycle hooks](https://docs.freshdock.dev/lifecycle-hooks.html) | Pre-update and post-update commands. |
+| [Registry auth](https://docs.freshdock.dev/registry-auth.html) | Private registries and credentials. |
+| [Deployment](https://docs.freshdock.dev/deployment.html) | Container, systemd, socket permissions, compatibility. |
+| [Troubleshooting](https://docs.freshdock.dev/troubleshooting.html) | Symptom-first fixes for common first-run issues. |
+| [Migrating from Watchtower](https://docs.freshdock.dev/migrating-from-watchtower.html) | Label/flag translation. |
+| [Architecture & roadmap](https://docs.freshdock.dev/PLAN.html) | Design, phases, goals, risks. |
 
 Runnable example stacks: [`examples/compose/`](examples/compose/). A commented config
 template: [`freshdock.toml.example`](freshdock.toml.example).
@@ -154,7 +154,7 @@ forks, but none combine what matters for a small homelab:
 |---|---|
 | Plain Docker | Primary target. The API version is negotiated per daemon; CI exercises the Docker engine shipped on GitHub's `ubuntu-latest` runners. |
 | Docker Desktop (Linux, macOS, Windows) | Supported. |
-| Portainer (CE and Business) | Supported via the same Docker socket. [Portainer mode](https://turbootzz.github.io/freshdock/portainer.html) can apply updates through Portainer webhooks with read-only Docker access (git stacks on CE; editor stacks and single containers on BE). |
+| Portainer (CE and Business) | Supported via the same Docker socket. [Portainer mode](https://docs.freshdock.dev/portainer.html) can apply updates through Portainer webhooks with read-only Docker access (git stacks on CE; editor stacks and single containers on BE). |
 | Podman 4+ | Supported via the Docker-compatible socket. |
 | containerd with nerdctl 2.3+ (rootful) | Supported with `FRESHDOCK_RUNTIME=nerdctl`, as a host binary running as root. Compose projects are updated one container at a time. |
 | Docker Compose | A project is updated as one unit: one-shot `service_completed_successfully` services are re-run first, the rest follow in `depends_on` order. Compose files are never read or written. |
@@ -163,12 +163,12 @@ forks, but none combine what matters for a small homelab:
 
 Socket discovery order, Podman paths, and the Docker API 1.44 floor for containers on more
 than one network are covered in
-[Deployment](https://turbootzz.github.io/freshdock/deployment.html).
+[Deployment](https://docs.freshdock.dev/deployment.html).
 
 ## Status & roadmap
 
 Phases 0-7 are complete and freshdock has been stable since `1.0.0`. The full plan and
-architecture live in [the roadmap](https://turbootzz.github.io/freshdock/PLAN.html);
+architecture live in [the roadmap](https://docs.freshdock.dev/PLAN.html);
 release mechanics in [RELEASE.md](RELEASE.md); per-version notes in
 [CHANGELOG.md](CHANGELOG.md).
 
