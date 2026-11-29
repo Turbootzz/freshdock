@@ -282,7 +282,7 @@ Every reported container logs `stale: running image is older than its threshold`
 | Cause | Fix |
 |---|---|
 | No threshold | Set `FRESHDOCK_STALE_DAYS` or a `freshdock.stale-days` label. With the fleet setting on, startup logs `stale image alerts enabled`. |
-| Mode `off`, or not enabled | Neither is checked. Use `freshdock.mode=watch` to audit without updating. |
+| Mode `off`, or not enabled | Neither is checked. To audit without updating, set `freshdock.mode=watch`, plus `freshdock.enable=true` on a container that is not enabled yet (unless `watch_all` is on). |
 | `freshdock.stale-days=0` or `freshdock.notify=false` | Either label excludes the container. |
 | Invalid `freshdock.stale-days` | The check is off for that container; a warning naming the label and value is logged once. |
 | No usable build date | Images dated 1970 or 1980 by reproducible builds are skipped. `docker image inspect --format '{{.Created}}' <image>` shows the date; `RUST_LOG=freshdock=debug` logs the skip. |

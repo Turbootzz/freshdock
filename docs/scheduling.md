@@ -122,7 +122,7 @@ same old image for months.
 | Per container | `freshdock.stale-days=<days>` overrides the fleet threshold, or turns the check on for that container alone. `freshdock.stale-days=0` or `freshdock.notify=false` excludes it. An invalid value turns the check off for that container and logs one warning; updates are unaffected. |
 | Cadence | At most one sweep an hour, right after a scheduler tick, so a container updated in that tick is judged on its new image. |
 | Message | One [`stale`](notifications.md#stale-image-alerts) notification per sweep for every container due a reminder, listing the first 20. `freshdock.notify=true` is not needed. |
-| Reminders | At most once every `stale_reminder_days` per container (default 7, `FRESHDOCK_STALE_REMINDER_DAYS`). A message no target accepted is retried at the next sweep. Once the container runs an image younger than its threshold, the reminder is cleared, so it is reported at once if it goes stale again. |
+| Reminders | At most once every `stale_reminder_days` per container (default 7, `FRESHDOCK_STALE_REMINDER_DAYS`). If targets subscribe to `stale` and every delivery fails, the message is retried at the next sweep. Once the container runs an image younger than its threshold, the reminder is cleared, so it is reported at once if it goes stale again. |
 | Restarts | Reminder state is in memory, so a restarted daemon sends the current list once more. |
 | Skipped | An image with no build date, or one dated before 2013 (reproducible builds often stamp 1970 or 1980). |
 

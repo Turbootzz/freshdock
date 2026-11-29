@@ -245,11 +245,23 @@ fn days(n: i64) -> String {
     }
 }
 
+/// Longest container name put in a stale title; Discord caps embed titles at 256.
+const STALE_TITLE_NAME_MAX: usize = 200;
+
+/// The container name as shown in a stale title, shortened when it would overflow.
+fn title_name(name: &str) -> String {
+    if name.chars().count() <= STALE_TITLE_NAME_MAX {
+        return name.to_owned();
+    }
+    let short: String = name.chars().take(STALE_TITLE_NAME_MAX).collect();
+    format!("{short}...")
+}
+
 /// Title and body for a stale-image digest.
 fn stale_text(images: &[StaleImage]) -> (String, String) {
     let (title, lead, tail) = match images {
         [one] => (
-            format!("Stale image: {}", one.container),
+            format!("Stale image: {}", title_name(&one.container)),
             "This running container uses an image older than its threshold:",
             "Update or replace it, or set freshdock.stale-days=0 on the container to stop these reminders.",
         ),
@@ -857,6 +869,18 @@ mod tests {
         );
         assert!(r.body.contains("freshdock.stale-days=0"), "{}", r.body);
         assert!(r.body.is_ascii(), "{}", r.body);
+    }
+
+    #[test]
+    fn a_long_container_name_is_shortened_in_the_title_only() {
+        let name = "a".repeat(244);
+        let event = NotifyEvent::StaleImages {
+            images: vec![stale_image(&name, "nginx:1.19")],
+        };
+        let r = event.render();
+        assert!(r.title.chars().count() <= 256, "{}", r.title.len());
+        assert!(r.title.ends_with("..."), "{}", r.title);
+        assert!(r.body.contains(&name), "{}", r.body);
     }
 
     #[test]

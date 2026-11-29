@@ -34,7 +34,7 @@ was built 60 or more days ago: the forgotten deployment that never gets patched.
 | Who is checked | Every enabled container whose mode is not `off`, including `watch` and digest-pinned ones. Stale alerts do not need `freshdock.notify=true`, but `freshdock.notify=false` or `freshdock.stale-days=0` excludes a container. |
 | Per container | `freshdock.stale-days=<days>` overrides the fleet value, or enables the check on its own; `0` excludes the container. An invalid value turns the check off for that container and logs one warning; updates are unaffected. |
 | Batching | One message per sweep for every container due a reminder: the first 20 by name, then a count of the rest. Sweeps run at most once an hour. |
-| Reminders | At most once every `stale_reminder_days` (default 7) per container. A message no target accepted is retried at the next sweep. A restart of freshdock sends the current list once more. |
+| Reminders | At most once every `stale_reminder_days` (default 7) per container. If targets subscribe to `stale` and every delivery fails, the message is retried at the next sweep. A restart of freshdock sends the current list once more. |
 | Routing | Subscribe a target with `triggers = ["stale"]` to send these somewhere of their own. |
 
 Details and a per-project override recipe are in
