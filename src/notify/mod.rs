@@ -1,16 +1,18 @@
 //! Notifications (Phase 6, PLAN §5.4).
 //!
-//! One [`Notifier`] trait, four backends (webhook / Discord / Telegram / SMTP),
-//! and a [`Dispatcher`] that renders each lifecycle event **once** and fans it
-//! out to every target subscribed to that event's [`Trigger`]. A send failure
-//! is logged and swallowed — notifications must never abort an update (the
+//! One [`Notifier`] trait, six backends (webhook / Discord / Telegram / SMTP /
+//! Gotify / Slack), and a [`Dispatcher`] that renders each lifecycle event
+//! **once** and fans it out to every target subscribed to that event's
+//! [`Trigger`]. A send failure is logged and swallowed — notifications must never abort an update (the
 //! scheduler's "a tick never propagates an error" contract).
 //!
 //! Wording lives in exactly one place ([`NotifyEvent::render`]); each backend
-//! only adapts the [`RenderedMessage`] to its wire format, so the three HTTP
+//! only adapts the [`RenderedMessage`] to its wire format, so the HTTP
 //! payloads and the email body can never drift apart (DRY).
 
 pub mod discord;
+pub mod gotify;
+pub mod slack;
 pub mod smtp;
 pub mod telegram;
 pub mod webhook;
@@ -25,6 +27,8 @@ use crate::config::{NotificationConfig, NotificationTarget, SmtpTls, resolve_smt
 use crate::format::short_digest;
 use crate::rollback::RollbackReason;
 use discord::DiscordNotifier;
+use gotify::GotifyNotifier;
+use slack::SlackNotifier;
 use smtp::{SmtpNotifier, SmtpParams};
 use telegram::TelegramNotifier;
 use webhook::WebhookNotifier;
@@ -317,6 +321,28 @@ fn build_target(
                 })?),
             )
         }
+        NotificationTarget::Gotify {
+            url,
+            app_token,
+            priority,
+            triggers,
+        } => (
+            triggers,
+            Box::new(GotifyNotifier::new(
+                name,
+                url.expose(),
+                &app_token,
+                priority,
+                http.clone(),
+            )?),
+        ),
+        NotificationTarget::Slack {
+            webhook_url,
+            triggers,
+        } => (
+            triggers,
+            Box::new(SlackNotifier::new(name, webhook_url.expose(), http.clone())),
+        ),
     };
     let triggers = parse_triggers(name, raw_triggers)?;
     Ok(Target { triggers, notifier })
@@ -353,22 +379,13 @@ pub enum NotifyError {
     Config { name: String, reason: String },
 }
 
-/// Shared POST-JSON path for the three HTTP backends (DRY). Strips the URL from
-/// any transport error via [`reqwest::Error::without_url`] so a webhook/Discord
+/// Shared send path for the HTTP backends (DRY). Strips the URL from any
+/// transport error via [`reqwest::Error::without_url`] so a webhook/Discord
 /// secret or a Telegram bot token embedded in the URL can never reach a log line
 /// (the [`crate::config::Secret`] invariant). A non-2xx becomes a typed
 /// [`NotifyError::Status`]; the dispatcher already logs which target failed.
-async fn post_json<B: Serialize + ?Sized>(
-    client: &reqwest::Client,
-    url: &str,
-    body: &B,
-) -> Result<(), NotifyError> {
-    let resp = client
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+async fn send_checked(req: reqwest::RequestBuilder) -> Result<(), NotifyError> {
+    let resp = req.send().await.map_err(reqwest::Error::without_url)?;
     let status = resp.status();
     if status.is_success() {
         Ok(())
@@ -377,14 +394,23 @@ async fn post_json<B: Serialize + ?Sized>(
     }
 }
 
+/// POST `body` as JSON to `url` through [`send_checked`].
+async fn post_json<B: Serialize + ?Sized>(
+    client: &reqwest::Client,
+    url: &str,
+    body: &B,
+) -> Result<(), NotifyError> {
+    send_checked(client.post(url).json(body)).await
+}
+
 /// One notification backend. `send` takes the already-rendered message so all
 /// wording stays centralized in [`NotifyEvent::render`].
 #[async_trait::async_trait]
 pub trait Notifier: Send + Sync {
     /// The target's config name (`[notifications.<name>]`), used only in logs.
     fn name(&self) -> &str;
-    /// The backend kind (`webhook`/`discord`/`telegram`/`smtp`) for the startup
-    /// summary. A `&'static str`, never a secret.
+    /// The backend kind (`webhook`/`discord`/`telegram`/`smtp`/`gotify`/`slack`)
+    /// for the startup summary. A `&'static str`, never a secret.
     fn kind(&self) -> &'static str;
     async fn send(&self, msg: &RenderedMessage) -> Result<(), NotifyError>;
 }
@@ -942,6 +968,22 @@ mod tests {
                 triggers: None,
             },
         );
+        targets.insert(
+            "push".to_string(),
+            NotificationTarget::Gotify {
+                url: Secret::new("https://proxyuser:PROXYSECRET@push.example.com"),
+                app_token: Secret::new("GOTIFYSECRET"),
+                priority: Some(8),
+                triggers: None,
+            },
+        );
+        targets.insert(
+            "team".to_string(),
+            NotificationTarget::Slack {
+                webhook_url: Secret::new("https://hooks.slack.com/services/T/B/SLACKSECRET"),
+                triggers: None,
+            },
+        );
         let d = Dispatcher::from_config(
             NotificationConfig { targets },
             crate::http::client().expect("http client"),
@@ -950,11 +992,34 @@ mod tests {
         assert!(out.contains("notification targets configured"), "{out}");
         assert!(out.contains("ops(webhook)"), "{out}");
         assert!(out.contains("chat(discord)"), "{out}");
+        assert!(out.contains("push(gotify)"), "{out}");
+        assert!(out.contains("team(slack)"), "{out}");
         assert!(out.contains("succeeded"), "{out}");
-        assert!(
-            !out.contains("SECRETTOKEN"),
-            "the summary must never print a secret: {out}"
-        );
+        for secret in ["SECRETTOKEN", "PROXYSECRET", "GOTIFYSECRET", "SLACKSECRET"] {
+            assert!(
+                !out.contains(secret),
+                "the summary must never print a secret: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_target_skips_a_gotify_target_with_a_bad_base_url() {
+        use crate::config::Secret;
+        for url in ["ftp://push.example.com", "not a url"] {
+            let target = NotificationTarget::Gotify {
+                url: Secret::new(url),
+                app_token: Secret::new("t"),
+                priority: None,
+                triggers: None,
+            };
+            let built = build_target("push", target, &crate::http::client().expect("http client"));
+            match built {
+                Err(NotifyError::Config { name, .. }) => assert_eq!(name, "push"),
+                Err(e) => panic!("expected a config error for {url}, got {e}"),
+                Ok(_) => panic!("{url} must be rejected"),
+            }
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ services:
     environment:
       FRESHDOCK_WATCH_ALL: "true"
       FRESHDOCK_DEFAULT_MODE: "nightly"
+      # FRESHDOCK_NOTIFY_ALL: "true" # notify for every container (needs a target)
     volumes:
       # Writable socket: nightly recreates containers.
       - /var/run/docker.sock:/var/run/docker.sock

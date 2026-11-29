@@ -41,7 +41,7 @@ these Docker labels, set in compose under `labels:` or with `docker run --label`
 | `freshdock.enable` | `true` / `false` | `false` (`true` under [`watch_all`](#watching-every-container)) | Master switch. Without `true`, the container is invisible to freshdock and every other label is ignored. Under [`watch_all`](#watching-every-container) an absent label counts as enabled (the other labels then apply as usual) and `false` is the explicit opt-out. |
 | `freshdock.mode` | `live` / `nightly` / `weekly` / `monthly` / `watch` / `off` | `watch` (or `[settings] default_mode`) | How and when this container updates. See [scheduling](scheduling.md). |
 | `freshdock.schedule` | 5-field cron | the mode's default | Override the cron for a calendar mode. Ignored for `live` / `watch` / `off`. See [cron syntax](scheduling.md#cron-syntax). |
-| `freshdock.notify` | `true` / `false` | `false` | Emit notifications for this container's update events. Requires a configured `[notifications.*]` target. See [notifications](notifications.md). |
+| `freshdock.notify` | `true` / `false` | `false` (`true` under [`notify_all`](notifications.md#notifying-for-every-container)) | Emit notifications for this container's update events. Requires a configured `[notifications.*]` target. See [notifications](notifications.md). |
 | `freshdock.cleanup` | `true` / `false` | `[settings] cleanup` (else `false`) | After a healthy update, remove the image the *old* container ran. Overrides the global `[settings] cleanup`. See [health & cleanup](health-and-rollback.md#image-cleanup). |
 | `freshdock.lifecycle.pre-update` | shell command | *(none)* | Exec'd (`sh -c`) in the old container before it is stopped; a non-zero exit, timeout, or exec failure skips the update. See [lifecycle hooks](lifecycle-hooks.md). |
 | `freshdock.lifecycle.pre-update-timeout` | seconds | `60` | Time budget for the pre-update hook; `0` disables the timeout. |
@@ -143,12 +143,14 @@ by `_`.
 | `FRESHDOCK_CONFIG` | config file path | The `--config` flag wins over it. |
 | `FRESHDOCK_REGISTRY_<NAME>_USERNAME` | `[registry.<name>] username` | `<NAME>` is an alias (`DOCKERHUB`, `GHCR`, `QUAY`, `LSCR`). Hosts with dots can't be expressed unambiguously; configure those in the file. |
 | `FRESHDOCK_REGISTRY_<NAME>_TOKEN` | `[registry.<name>] token` | A token, with or without a username, is enough to create a registry entry from the environment alone. |
-| `FRESHDOCK_NOTIFY_<NAME>_URL` | declares a notification target | A [shoutrrr-style URL](notifications.md#declaring-targets-from-the-environment) (`discord://`, `telegram://`, `smtp://`, or `https://`) creates the target from the environment alone. A bad URL warns and is skipped. |
+| `FRESHDOCK_NOTIFY_<NAME>_URL` | declares a notification target | A [shoutrrr-style URL](notifications.md#declaring-targets-from-the-environment) (`discord://`, `telegram://`, `smtp://`, `gotify://`, `slack://`, or `https://`) creates the target from the environment alone. A bad URL warns and is skipped. |
 | `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | an env-declared target's `triggers` | Optional comma list of `available,succeeded,failed`; omit for all three. Pairs with the `_URL` variable. |
 | `FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN` | a Telegram target's `bot_token` | Overrides the secret on an already-declared target (file or `_URL`). |
 | `FRESHDOCK_NOTIFY_<NAME>_PASSWORD` | an SMTP target's `password` | Same: overrides the secret on an already-declared target. |
+| `FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN` | a Gotify target's `app_token` | Same: overrides the secret on an already-declared target. |
 | `FRESHDOCK_DEFAULT_MODE` | `[settings] default_mode` | One of `live`/`nightly`/`weekly`/`monthly`/`watch`/`off`. An invalid value warns and the file value (else `watch`) applies. |
 | `FRESHDOCK_WATCH_ALL` | `[settings] watch_all` | `true`/`false`/`1`/`0`, case-insensitive. Treats every running container as enabled unless it opts out. See [watching every container](#watching-every-container). |
+| `FRESHDOCK_NOTIFY_ALL` | `[settings] notify_all` | `true`/`false`/`1`/`0`, case-insensitive. Every enabled container notifies unless it sets `freshdock.notify=false`. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `FRESHDOCK_COMPOSE_AWARE` | `[settings] compose_aware` | `true`/`false`/`1`/`0`, case-insensitive. On by default. Rolls a Compose project out as one unit. See [Compose projects](compose.md). |
 | `FRESHDOCK_ONE_SHOT_TIMEOUT` | `[settings] one_shot_timeout` | Whole number of seconds a compose one-shot may run before the rollout gives up. Default `600`. An invalid value warns and the file value applies. |
 | `FRESHDOCK_CLEANUP` | `[settings] cleanup` | `true`/`false`/`1`/`0`, case-insensitive. An invalid value warns and the file value applies. |
@@ -183,9 +185,9 @@ When present, it is resolved in this order:
 An explicit path (flag or env) that doesn't exist is an error; a missing default
 `./freshdock.toml` is fine (you get an empty config). Secrets in the file are
 redacted in all log output, even at `RUST_LOG=trace`. Registry tokens, Telegram
-bot tokens, and SMTP passwords can come from
-[environment variables](#environment-variables) instead; a webhook or Discord URL
-stays in the file unless the whole target is declared with
+bot tokens, SMTP passwords, and Gotify app tokens can come from
+[environment variables](#environment-variables) instead; a webhook, Discord, or
+Slack URL stays in the file unless the whole target is declared with
 `FRESHDOCK_NOTIFY_<NAME>_URL`.
 
 The file has three top-level tables, all optional: `[settings]`, `[registry.*]`,
@@ -204,6 +206,7 @@ that overrides it.
 default_mode   = "watch"   # fallback mode; invalid value falls back to watch
 watch_all        = false   # true: every running container counts as enabled unless it opts out
                            # (enable=false, watchtower enable=false, mode=off)
+notify_all       = false   # true: every enabled container notifies unless freshdock.notify=false
 compose_aware    = true    # roll a Compose project out as one unit
 one_shot_timeout = 600     # seconds a compose one-shot may run before the rollout gives up
 cleanup          = false   # remove the replaced image after a healthy update
@@ -214,6 +217,7 @@ prune_dangling   = false   # daemon-wide dangling-image prune after each update 
 |---|---|---|---|---|
 | `default_mode` | `FRESHDOCK_DEFAULT_MODE` | string (a mode name) | unset, so `watch` | Applied to enabled containers without a `freshdock.mode` label. A `freshdock.mode` label always overrides it. |
 | `watch_all` | `FRESHDOCK_WATCH_ALL` | bool | `false` | Enables every running container unless it opts out, and gives those containers `default_mode` (else `watch`). See [watching every container](#watching-every-container). |
+| `notify_all` | `FRESHDOCK_NOTIFY_ALL` | bool | `false` | Default for `freshdock.notify` on every enabled container. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `compose_aware` | `FRESHDOCK_COMPOSE_AWARE` | bool | `true` | Treats a Compose project as one update unit: re-runs the one-shots it waits on, updates in `depends_on` order, and aborts if a one-shot fails. See [Compose projects](compose.md). |
 | `one_shot_timeout` | `FRESHDOCK_ONE_SHOT_TIMEOUT` | integer (seconds) | `600` | How long a compose one-shot may run before the rollout aborts. Raise it for slow migrations. |
 | `cleanup` | `FRESHDOCK_CLEANUP` | bool | `false` | Default for `freshdock.cleanup`. Best-effort; a shared image in use elsewhere is kept, and a cleanup failure never fails the update. |
@@ -286,6 +290,16 @@ from     = "freshdock@example.com"
 to       = ["admin@example.com"]      # non-empty list
 tls      = "starttls"                 # starttls (default) | implicit (465) | none
 triggers = ["succeeded", "failed"]
+
+[notifications.gotify]
+type      = "gotify"
+url       = "https://push.example.com"  # base URL, subpath allowed
+app_token = "AbCdEf.123"              # or FRESHDOCK_NOTIFY_GOTIFY_APP_TOKEN
+priority  = 5                         # optional; omitted uses the app default
+
+[notifications.slack]
+type        = "slack"
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
 ```
 
 Per-type keys:
@@ -295,6 +309,8 @@ Per-type keys:
 | `webhook` | `url` (secret) | Generic JSON POST. |
 | `discord` | `webhook_url` (secret) | Posts a coloured embed. |
 | `telegram` | `bot_token` (secret), `chat_id` | Plain-text message via the Bot API. |
+| `gotify` | `url` (secret), `app_token` (secret), `priority`? | `url` is the server base URL (subpath allowed). `priority` is 0 to 255; omitted uses the application's default. The token is sent in the `X-Gotify-Key` header. |
+| `slack` | `webhook_url` (secret) | Incoming webhook only; bot tokens are not supported. |
 | `smtp` | `host`, `port`?, `username`?, `password`? (secret), `from`, `to` (list), `tls` (=`"starttls"`) | `tls` is `"starttls"` \| `"implicit"` \| `"none"` (plaintext, dev only, logged as a warning). An omitted `port` defaults from the mode: 587 (starttls), 465 (implicit), 25 (none); set it explicitly for a relay on another port (e.g. mailpit on 1025). The legacy `starttls = true\|false` maps to starttls/implicit; keeping both keys is fine when they agree, a contradictory pair is an error. `username`+`password` must be set together or both omitted (anonymous relay). |
 
 All targets also accept `triggers = ["available", "succeeded", "failed"]` (subset

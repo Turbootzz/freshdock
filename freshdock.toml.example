@@ -14,14 +14,16 @@
 
 # ── Fleet-wide defaults ──────────────────────────────────────────────────────
 # Env alternatives: FRESHDOCK_DEFAULT_MODE, FRESHDOCK_WATCH_ALL,
-# FRESHDOCK_COMPOSE_AWARE, FRESHDOCK_ONE_SHOT_TIMEOUT, FRESHDOCK_CLEANUP,
-# FRESHDOCK_PRUNE_DANGLING (env wins over the file).
+# FRESHDOCK_NOTIFY_ALL, FRESHDOCK_COMPOSE_AWARE, FRESHDOCK_ONE_SHOT_TIMEOUT,
+# FRESHDOCK_CLEANUP, FRESHDOCK_PRUNE_DANGLING (env wins over the file).
 
 # [settings]
 # default_mode     = "watch" # mode for enabled containers without a freshdock.mode
 #                            # label: live | nightly | weekly | monthly | watch | off
 # watch_all        = false   # true: every running container counts as enabled unless
 #                            # it opts out (freshdock.enable=false, watchtower enable=false, mode=off)
+# notify_all       = false   # true: every enabled container notifies unless
+#                            # it sets freshdock.notify=false
 # compose_aware    = true    # roll a Compose project out as one unit
 # one_shot_timeout = 600     # seconds a compose one-shot may run before the rollout gives up
 # cleanup          = false   # remove the replaced image after a healthy update;
@@ -48,7 +50,7 @@
 # One table per target, selected by `type`. `triggers` is an optional subset of
 # ["available", "succeeded", "failed"]; omit it to receive all three.
 # Secrets can stay out of the file: FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN (telegram),
-# FRESHDOCK_NOTIFY_<NAME>_PASSWORD (smtp).
+# FRESHDOCK_NOTIFY_<NAME>_PASSWORD (smtp), FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN (gotify).
 
 # [notifications.ops-webhook]
 # type = "webhook"
@@ -74,3 +76,14 @@
 # from     = "freshdock@example.com"
 # to       = ["admin@example.com"]
 # tls      = "starttls"                 # starttls (default) | implicit (465) | none
+
+# [notifications.gotify]
+# type      = "gotify"
+# url       = "https://push.example.com"  # base URL, subpath allowed
+# app_token = "AbCdEf.123"              # or FRESHDOCK_NOTIFY_GOTIFY_APP_TOKEN
+# priority  = 5                         # optional; omitted uses the app default
+
+# [notifications.slack]
+# type        = "slack"
+# webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+# triggers    = ["failed"]

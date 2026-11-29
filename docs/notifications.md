@@ -1,7 +1,8 @@
 # Notifications
 
 The scheduler ([`freshdock run`](cli-reference.md#freshdock-run)) can notify you when
-an opted-in container (`freshdock.notify=true`) reaches one of three events. Configure
+an opted-in container (`freshdock.notify=true`, or every enabled container under
+[`notify_all`](#notifying-for-every-container)) reaches one of three events. Configure
 a target as a [`[notifications.<name>]`](configuration.md#notificationsname) table in
 `freshdock.toml`, or declare it entirely from the environment with a
 [shoutrrr-style URL](#declaring-targets-from-the-environment).
@@ -29,6 +30,29 @@ At startup `freshdock run` logs the targets it loaded
 or `no notification targets configured` when none were found. A typo'd or unset
 `FRESHDOCK_NOTIFY_*` variable is therefore visible at boot rather than only when an
 update later fails to notify.
+
+## Notifying for every container
+
+`notify_all` makes every enabled container notify unless it sets
+`freshdock.notify=false`. Set it in [`[settings]`](configuration.md#settings) or
+with `FRESHDOCK_NOTIFY_ALL=true`. It is independent of `watch_all`, and the two
+combine.
+
+| Container | `notify_all` off | `notify_all` on |
+|---|---|---|
+| Not enabled (no label, `watch_all` off) | no | no |
+| `freshdock.enable=true`, no notify label | no | yes |
+| Unlabelled, enabled by `watch_all` | no | yes |
+| `freshdock.notify=true` | yes | yes |
+| `freshdock.notify=false` | no | no |
+| `freshdock.enable=false` or watchtower `enable=false` | no | no |
+| `freshdock.mode=off` | nothing fires | nothing fires |
+
+- Compose rollouts follow the same rule per container.
+- `notify_all` on with no target configured logs a warning at startup.
+- With `watch_all` and `notify_all` both on, every outdated `watch` container sends
+  one `available` notification on the first poll, and again after a restart (the
+  record of what was already announced lives in memory only).
 
 ## Backends
 
@@ -126,6 +150,59 @@ mailpit on `localhost`.
 See the [SMTP smoke-test playbook](manual-tests/smtp.md) to verify delivery against
 a local catcher.
 
+### Gotify
+
+A Gotify message (`POST /message`) with the title, the body, and an optional
+priority. The app token goes in the `X-Gotify-Key` header, never in the URL.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `url` | yes | Server base URL, including any subpath (`https://example.com/gotify`). |
+| `app_token` | yes | The application token. |
+| `priority` | no | 0 to 255. Omitted uses the application's default priority. |
+
+```toml
+[notifications.gotify]
+type      = "gotify"
+url       = "https://push.example.com"
+app_token = "AbCdEf.123"         # or FRESHDOCK_NOTIFY_GOTIFY_APP_TOKEN
+priority  = 5
+```
+
+Give `url` the final scheme and host. A redirect (for example http to https)
+would carry the token header along to wherever it points.
+
+One target has one priority. To make failures louder than the rest, declare two
+targets with different `triggers`:
+
+```toml
+[notifications.gotify]
+type      = "gotify"
+url       = "https://push.example.com"
+app_token = "AbCdEf.123"
+priority  = 2
+triggers  = ["available", "succeeded"]
+
+[notifications.gotify-alert]
+type      = "gotify"
+url       = "https://push.example.com"
+app_token = "AbCdEf.123"
+priority  = 8
+triggers  = ["failed"]
+```
+
+### Slack
+
+A message to a Slack incoming webhook: the title in bold above the body. Bot
+tokens (`xoxb-...`) are not supported.
+
+```toml
+[notifications.slack]
+type        = "slack"
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+triggers    = ["failed"]
+```
+
 ## Declaring targets from the environment
 
 Every backend can be declared without a file, using a shoutrrr-style URL (the same
@@ -142,10 +219,12 @@ backend:
 
 | Scheme | Example | Becomes |
 |---|---|---|
-| `https` / `http` | `https://example.com/hooks/freshdock` | a generic **webhook** |
+| `https` / `http` | `https://example.com/hooks/freshdock` | a generic **webhook** (a `hooks.slack.com` URL becomes **Slack**) |
 | `discord` | `discord://TOKEN@WEBHOOK_ID` | a **Discord** webhook |
 | `telegram` | `telegram://BOT_TOKEN@telegram?chats=CHAT_ID` | a **Telegram** message |
 | `smtp` | `smtp://user:pass@host:587/?from=ops@x.com&to=a@x.com,b@y.com&tls=starttls` | an **SMTP** email |
+| `gotify` | `gotify://push.example.com/APP_TOKEN?priority=5` | a **Gotify** message |
+| `slack` | `slack://hook:TA-TB-TC@webhook` | a **Slack** incoming webhook |
 
 ```bash
 # one Discord target, succeeded + failed only, no file involved
@@ -166,6 +245,15 @@ Notes:
   target is skipped.
 - An omitted port in an `smtp://` URL follows the same mode-based default as the
   file key (587 / 465 / 25).
+- A `gotify://` URL takes the app token as its last path segment; anything before
+  it is the server subpath (`gotify://host:8080/gotify/APP_TOKEN`). It uses https;
+  add `?disabletls=yes` for plain http. `?priority=N` sets the priority. Other
+  shoutrrr keys such as `title` are ignored. An invalid `priority` or `disabletls`
+  value skips the target.
+- Slack accepts both shoutrrr forms: `slack://hook:TA-TB-TC@webhook` and the
+  legacy `slack://[botname@]TA/TB/TC` from Watchtower's docs. Both become
+  `https://hooks.slack.com/services/TA/TB/TC`. A bot token URL
+  (`slack://xoxb:...`) is rejected.
 - An invalid URL or unknown scheme is warned and skipped, never fatal: the same
   resilience as a malformed file target.
 - If a `<NAME>` is already declared in the file, the file target wins and the env
@@ -173,12 +261,14 @@ Notes:
 
 ## Secrets
 
-Webhook URLs, Discord webhook URLs, Telegram bot tokens, and SMTP passwords are
-treated as secrets and redacted in all logs. A secret on a file-declared target can
-also come from the environment instead of the file:
+Webhook URLs, Discord and Slack webhook URLs, Telegram bot tokens, SMTP passwords,
+and Gotify URLs and app tokens are treated as secrets and redacted in all logs. A
+secret on a file-declared target can also come from the environment instead of the
+file:
 
 - `FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN`: a Telegram target's `bot_token`
 - `FRESHDOCK_NOTIFY_<NAME>_PASSWORD`: an SMTP target's `password`
+- `FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN`: a Gotify target's `app_token`
 
 To declare a whole target, secret included, from the environment, use
 [`FRESHDOCK_NOTIFY_<NAME>_URL`](#declaring-targets-from-the-environment).

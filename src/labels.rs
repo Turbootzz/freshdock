@@ -99,6 +99,8 @@ pub struct PolicyDefaults {
     /// Treat a container with no enable label as enabled (issue #79). The
     /// explicit opt-outs still apply.
     pub watch_all: bool,
+    /// Default for `freshdock.notify` on an enabled container (issue #110).
+    pub notify_all: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,7 +158,7 @@ pub fn parse_policy(
     };
 
     let notify = match labels.get("freshdock.notify") {
-        None => false,
+        None => defaults.notify_all,
         Some(v) => parse_bool("freshdock.notify", v)?,
     };
 
@@ -1087,5 +1089,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.schedule.as_deref(), Some("0 4 * * *"));
+    }
+
+    // --- notify_all fleet-wide default (issue #110) ---
+
+    /// Defaults with `notify_all` switched on.
+    fn notify_all() -> PolicyDefaults {
+        PolicyDefaults {
+            notify_all: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn notify_all_defaults_an_enabled_container_to_notify() {
+        let p = parse_policy(&labels(&[("freshdock.enable", "true")]), notify_all()).unwrap();
+        assert!(p.enabled);
+        assert!(p.notify);
+    }
+
+    #[test]
+    fn notify_false_label_opts_out_under_notify_all() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.notify", "false")]),
+            notify_all(),
+        )
+        .unwrap();
+        assert!(!p.notify);
+    }
+
+    #[test]
+    fn notify_true_label_still_works_without_notify_all() {
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.notify", "true")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert!(p.notify);
+        let p = parse_policy(
+            &labels(&[("freshdock.enable", "true")]),
+            PolicyDefaults::default(),
+        )
+        .unwrap();
+        assert!(!p.notify, "no label and no notify_all stays silent");
+    }
+
+    #[test]
+    fn notify_all_never_enables_or_notifies_a_disabled_container() {
+        for pairs in [&[][..], &[("freshdock.enable", "false")][..]] {
+            let p = parse_policy(&labels(pairs), notify_all()).unwrap();
+            assert!(!p.enabled, "{pairs:?}");
+            assert!(!p.notify, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn notify_all_with_watch_all_covers_unlabelled_containers() {
+        let p = parse_policy(
+            &labels(&[]),
+            PolicyDefaults {
+                watch_all: true,
+                notify_all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(p.enabled);
+        assert!(p.auto_enabled);
+        assert!(p.notify);
+    }
+
+    #[test]
+    fn notify_all_applies_to_a_watchtower_enabled_container() {
+        let p = parse_policy(
+            &labels(&[("com.centurylinklabs.watchtower.enable", "true")]),
+            notify_all(),
+        )
+        .unwrap();
+        assert!(p.enabled);
+        assert!(p.notify);
+    }
+
+    #[test]
+    fn invalid_notify_label_still_errors_under_notify_all() {
+        let err = parse_policy(
+            &labels(&[("freshdock.enable", "true"), ("freshdock.notify", "sure")]),
+            notify_all(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LabelError::InvalidBool { ref key, .. } if key == "freshdock.notify")
+        );
     }
 }

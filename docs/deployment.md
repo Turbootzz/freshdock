@@ -57,7 +57,10 @@ services:
 Add `FRESHDOCK_WATCH_ALL: "true"` to that block if you would rather not label each
 container: every running container is then included unless it opts out, on the mode
 set by `FRESHDOCK_DEFAULT_MODE`. See
-[watching every container](configuration.md#watching-every-container).
+[watching every container](configuration.md#watching-every-container). Add
+`FRESHDOCK_NOTIFY_ALL: "true"` as well to notify for all of them without a
+`freshdock.notify` label on each, see
+[notifying for every container](notifications.md#notifying-for-every-container).
 
 The full list is the [env-var table](configuration.md#environment-variables).
 
