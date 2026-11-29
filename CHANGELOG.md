@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- *(nerdctl)* support nerdctl on containerd as an opt-in runtime ([#115](https://github.com/Turbootzz/freshdock/pull/115))
 - *(portainer)* redeploy through Portainer webhooks with read-only Docker access ([#121](https://github.com/Turbootzz/freshdock/pull/121))
 - *(scheduler)* alert when a running image is older than a threshold ([#119](https://github.com/Turbootzz/freshdock/pull/119))
 - *(notify)* add Gotify and Slack backends and a notify_all setting ([#120](https://github.com/Turbootzz/freshdock/pull/120))
@@ -22,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- Feat/nerdctl support ([#115](https://github.com/Turbootzz/freshdock/pull/115))
 - *(deps)* bump the cargo-minor-patch group across 1 directory with 7 updates ([#118](https://github.com/Turbootzz/freshdock/pull/118))
 - Increase PREFLIGHT_TIMEOUT from 2 to 5 seconds ([#80](https://github.com/Turbootzz/freshdock/pull/80))
 
