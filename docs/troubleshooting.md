@@ -16,6 +16,7 @@ reference page with the full story.
 - [A sidecar on `network_mode: container:X` lost its network](#a-sidecar-on-network_mode-containerx-lost-its-network)
 - [My app updated but its database migration didn't run](#my-app-updated-but-its-database-migration-didnt-run)
 - [A compose rollout aborted](#a-compose-rollout-aborted)
+- [I expected a stale image alert and got none](#i-expected-a-stale-image-alert-and-got-none)
 - [Where are the logs?](#where-are-the-logs)
 
 ---
@@ -272,6 +273,25 @@ wait for the next scheduled cycle. Nothing is rolled back automatically: the com
 already ran and may have applied part of its work, so restoring the previous
 container object would change nothing about your database while throwing the
 evidence away. See [when a one-shot fails](compose.md#when-a-one-shot-fails).
+
+## I expected a stale image alert and got none
+
+Every reported container logs `stale: running image is older than its threshold` at
+`warn`. If that line is missing:
+
+| Cause | Fix |
+|---|---|
+| No threshold | Set `FRESHDOCK_STALE_DAYS` or a `freshdock.stale-days` label. With the fleet setting on, startup logs `stale image alerts enabled`. |
+| Mode `off`, or not enabled | Neither is checked. To audit without updating, set `freshdock.mode=watch`, plus `freshdock.enable=true` on a container that is not enabled yet (unless `watch_all` is on). |
+| `freshdock.stale-days=0` or `freshdock.notify=false` | Either label excludes the container. |
+| Invalid `freshdock.stale-days` | The check is off for that container; a warning naming the label and value is logged once. |
+| No usable build date | Images dated 1970 or 1980 by reproducible builds are skipped. `docker image inspect --format '{{.Created}}' <image>` shows the date; `RUST_LOG=freshdock=debug` logs the skip. |
+| Already reported | A container is reminded at most every `stale_reminder_days` (default 7). |
+
+If the log line is there but no message arrived, check the target's `triggers`: a
+list without `"stale"` does not receive it.
+
+See [Scheduling: stale image alerts](scheduling.md#stale-image-alerts).
 
 ## Where are the logs?
 

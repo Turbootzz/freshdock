@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bollard::models::ContainerSummary;
+use chrono::{DateTime, Utc};
 
 use super::{Docker, DockerError};
 
@@ -35,6 +36,10 @@ pub trait DockerCheck {
     async fn inspect_image(&self, image: &str) -> Result<LocalImage, DockerError>;
     /// Inspect a container for its `Config.Image` and the id of the image it runs.
     async fn container_image(&self, id: &str) -> Result<ContainerImage, DockerError>;
+    /// A local image's build timestamp; defaulted to `None` (undated) for fakes.
+    async fn image_created(&self, _image: &str) -> Result<Option<DateTime<Utc>>, DockerError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -55,5 +60,9 @@ impl DockerCheck for Docker {
             reference: spec.image_ref,
             image_id: spec.image_id,
         })
+    }
+
+    async fn image_created(&self, image: &str) -> Result<Option<DateTime<Utc>>, DockerError> {
+        Docker::image_created(self, image).await
     }
 }

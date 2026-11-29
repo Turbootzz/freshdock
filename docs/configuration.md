@@ -41,7 +41,8 @@ these Docker labels, set in compose under `labels:` or with `docker run --label`
 | `freshdock.enable` | `true` / `false` | `false` (`true` under [`watch_all`](#watching-every-container)) | Master switch. Without `true`, the container is invisible to freshdock and every other label is ignored. Under [`watch_all`](#watching-every-container) an absent label counts as enabled (the other labels then apply as usual) and `false` is the explicit opt-out. |
 | `freshdock.mode` | `live` / `nightly` / `weekly` / `monthly` / `watch` / `off` | `watch` (or `[settings] default_mode`) | How and when this container updates. See [scheduling](scheduling.md). |
 | `freshdock.schedule` | 5-field cron | the mode's default | Override the cron for a calendar mode. Ignored for `live` / `watch` / `off`. See [cron syntax](scheduling.md#cron-syntax). |
-| `freshdock.notify` | `true` / `false` | `false` (`true` under [`notify_all`](notifications.md#notifying-for-every-container)) | Emit notifications for this container's update events. Requires a configured `[notifications.*]` target. See [notifications](notifications.md). |
+| `freshdock.notify` | `true` / `false` | `false` (`true` under [`notify_all`](notifications.md#notifying-for-every-container)) | Emit notifications for this container's update events. Requires a configured `[notifications.*]` target. An explicit `false` also keeps the container out of [stale image alerts](scheduling.md#stale-image-alerts). See [notifications](notifications.md). |
+| `freshdock.stale-days` | whole days | `[settings] stale_days` (else off) | Alert when the image this container runs was built at least this many days ago. Works on its own, without the fleet setting or `freshdock.notify=true`; `0` excludes the container. An invalid value turns the check off for this container and logs a warning, but never blocks its updates. See [stale image alerts](scheduling.md#stale-image-alerts). |
 | `freshdock.cleanup` | `true` / `false` | `[settings] cleanup` (else `false`) | After a healthy update, remove the image the *old* container ran. Overrides the global `[settings] cleanup`. See [health & cleanup](health-and-rollback.md#image-cleanup). |
 | `freshdock.lifecycle.pre-update` | shell command | *(none)* | Exec'd (`sh -c`) in the old container before it is stopped; a non-zero exit, timeout, or exec failure skips the update. See [lifecycle hooks](lifecycle-hooks.md). |
 | `freshdock.lifecycle.pre-update-timeout` | seconds | `60` | Time budget for the pre-update hook; `0` disables the timeout. |
@@ -144,7 +145,7 @@ by `_`.
 | `FRESHDOCK_REGISTRY_<NAME>_USERNAME` | `[registry.<name>] username` | `<NAME>` is an alias (`DOCKERHUB`, `GHCR`, `QUAY`, `LSCR`). Hosts with dots can't be expressed unambiguously; configure those in the file. |
 | `FRESHDOCK_REGISTRY_<NAME>_TOKEN` | `[registry.<name>] token` | A token, with or without a username, is enough to create a registry entry from the environment alone. |
 | `FRESHDOCK_NOTIFY_<NAME>_URL` | declares a notification target | A [shoutrrr-style URL](notifications.md#declaring-targets-from-the-environment) (`discord://`, `telegram://`, `smtp://`, `gotify://`, `slack://`, or `https://`) creates the target from the environment alone. A bad URL warns and is skipped. |
-| `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | an env-declared target's `triggers` | Optional comma list of `available,succeeded,failed`; omit for all three. Pairs with the `_URL` variable. |
+| `FRESHDOCK_NOTIFY_<NAME>_TRIGGERS` | an env-declared target's `triggers` | Optional comma list of `available,succeeded,failed,stale`; omit for all four. Pairs with the `_URL` variable. |
 | `FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN` | a Telegram target's `bot_token` | Overrides the secret on an already-declared target (file or `_URL`). |
 | `FRESHDOCK_NOTIFY_<NAME>_PASSWORD` | an SMTP target's `password` | Same: overrides the secret on an already-declared target. |
 | `FRESHDOCK_NOTIFY_<NAME>_APP_TOKEN` | a Gotify target's `app_token` | Same: overrides the secret on an already-declared target. |
@@ -153,6 +154,8 @@ by `_`.
 | `FRESHDOCK_NOTIFY_ALL` | `[settings] notify_all` | `true`/`false`/`1`/`0`, case-insensitive. Every enabled container notifies unless it sets `freshdock.notify=false`. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `FRESHDOCK_COMPOSE_AWARE` | `[settings] compose_aware` | `true`/`false`/`1`/`0`, case-insensitive. On by default. Rolls a Compose project out as one unit. See [Compose projects](compose.md). |
 | `FRESHDOCK_ONE_SHOT_TIMEOUT` | `[settings] one_shot_timeout` | Whole number of seconds a compose one-shot may run before the rollout gives up. Default `600`. An invalid value warns and the file value applies. |
+| `FRESHDOCK_STALE_DAYS` | `[settings] stale_days` | Whole number of days. Unset or `0` is off. An invalid value warns and the file value applies. See [stale image alerts](scheduling.md#stale-image-alerts). |
+| `FRESHDOCK_STALE_REMINDER_DAYS` | `[settings] stale_reminder_days` | Whole number of days between two stale alerts for one container, at least `1`. Default `7`. An invalid value (or `0`) warns and the file value applies. |
 | `FRESHDOCK_CLEANUP` | `[settings] cleanup` | `true`/`false`/`1`/`0`, case-insensitive. An invalid value warns and the file value applies. |
 | `FRESHDOCK_PRUNE_DANGLING` | `[settings] prune_dangling` | Same boolean forms as `FRESHDOCK_CLEANUP`. |
 | `FRESHDOCK_INTERVAL`, `FRESHDOCK_TICK`, `FRESHDOCK_STOP_TIMEOUT` | the `run` flags of the same name | The flag wins over the env var. An invalid value is a startup error (it *is* the flag). See the [CLI reference](cli-reference.md#freshdock-run). |
@@ -209,6 +212,8 @@ watch_all        = false   # true: every running container counts as enabled unl
 notify_all       = false   # true: every enabled container notifies unless freshdock.notify=false
 compose_aware    = true    # roll a Compose project out as one unit
 one_shot_timeout = 600     # seconds a compose one-shot may run before the rollout gives up
+# stale_days     = 60      # alert when a running image is this many days old (unset = off)
+stale_reminder_days = 7    # repeat a stale alert at most this often per container
 cleanup          = false   # remove the replaced image after a healthy update
 prune_dangling   = false   # daemon-wide dangling-image prune after each update (no per-container label)
 ```
@@ -220,6 +225,8 @@ prune_dangling   = false   # daemon-wide dangling-image prune after each update 
 | `notify_all` | `FRESHDOCK_NOTIFY_ALL` | bool | `false` | Default for `freshdock.notify` on every enabled container. See [notifying for every container](notifications.md#notifying-for-every-container). |
 | `compose_aware` | `FRESHDOCK_COMPOSE_AWARE` | bool | `true` | Treats a Compose project as one update unit: re-runs the one-shots it waits on, updates in `depends_on` order, and aborts if a one-shot fails. See [Compose projects](compose.md). |
 | `one_shot_timeout` | `FRESHDOCK_ONE_SHOT_TIMEOUT` | integer (seconds) | `600` | How long a compose one-shot may run before the rollout aborts. Raise it for slow migrations. |
+| `stale_days` | `FRESHDOCK_STALE_DAYS` | integer (days) | unset (off) | Alert when a running image was built at least this long ago. `0` is off. A `freshdock.stale-days` label overrides it. See [stale image alerts](scheduling.md#stale-image-alerts). |
+| `stale_reminder_days` | `FRESHDOCK_STALE_REMINDER_DAYS` | integer (days) | `7` | Minimum days between two stale alerts for one container. `0` warns and uses `7`. |
 | `cleanup` | `FRESHDOCK_CLEANUP` | bool | `false` | Default for `freshdock.cleanup`. Best-effort; a shared image in use elsewhere is kept, and a cleanup failure never fails the update. |
 | `prune_dangling` | `FRESHDOCK_PRUNE_DANGLING` | bool | `false` | Daemon-wide; prunes untagged images after a success. Best-effort. No per-container label. |
 
@@ -258,8 +265,9 @@ One table per target, selected by `type`. A target can equally be declared from
 the environment with
 [`FRESHDOCK_NOTIFY_<NAME>_URL`](notifications.md#declaring-targets-from-the-environment);
 the file form below is for when you'd rather keep it in config. Every target may
-set an optional `triggers` list to subscribe to a subset of events; omit it (or
-use `[]`) to receive all three (`available`, `succeeded`, `failed`). Payload
+set an optional `triggers` list to subscribe to a subset of events; omit it to
+receive all four (`available`, `succeeded`, `failed`, `stale`), or use `[]` to
+receive none. Payload
 formats and the event/mode matrix are documented in
 [notifications.md](notifications.md).
 
@@ -267,7 +275,7 @@ formats and the event/mode matrix are documented in
 [notifications.ops-webhook]
 type = "webhook"
 url  = "https://example.com/hooks/freshdock"
-# triggers omitted: all of available, succeeded, failed
+# triggers omitted: all of available, succeeded, failed, stale
 
 [notifications.discord]
 type        = "discord"
@@ -313,8 +321,8 @@ Per-type keys:
 | `slack` | `webhook_url` (secret) | An incoming webhook URL, or a `slack://` form as in the env URL. Bot tokens are not supported. |
 | `smtp` | `host`, `port`?, `username`?, `password`? (secret), `from`, `to` (list), `tls` (=`"starttls"`) | `tls` is `"starttls"` \| `"implicit"` \| `"none"` (plaintext, dev only, logged as a warning). An omitted `port` defaults from the mode: 587 (starttls), 465 (implicit), 25 (none); set it explicitly for a relay on another port (e.g. mailpit on 1025). The legacy `starttls = true\|false` maps to starttls/implicit; keeping both keys is fine when they agree, a contradictory pair is an error. `username`+`password` must be set together or both omitted (anonymous relay). |
 
-All targets also accept `triggers = ["available", "succeeded", "failed"]` (subset
-allowed).
+All targets also accept `triggers = ["available", "succeeded", "failed", "stale"]`
+(subset allowed).
 
 ---
 

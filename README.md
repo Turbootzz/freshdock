@@ -37,6 +37,7 @@ with a dead service.
 | **Compose-aware rollouts** | A Compose project updates as one unit: the one-shot `migrate` service your app waits on is re-run before the new code starts, and a failed migration aborts the rollout. Read from Compose's own labels, no compose file needed. |
 | **VPN stacks survive updates** | Containers routed through another container's network (`network_mode: container:X`, the gluetun pattern) are re-attached after that container updates instead of being left offline. |
 | **Watchtower drop-in** | Reads `com.centurylinklabs.watchtower.*` labels (enable, monitor-only, lifecycle hooks) directly, so a fleet migrates without relabelling. `FRESHDOCK_WATCH_ALL=true` restores Watchtower's opt-out model, still on `watch` until `FRESHDOCK_DEFAULT_MODE` picks an updating mode. |
+| **Stale image alerts** | Opt in with `FRESHDOCK_STALE_DAYS=60` to hear about enabled containers (labelled, or all of them under `watch_all`, mode not `off`) whose image was built longer ago than that: one batched message, repeated at most weekly. Catches the forgotten deployment that never gets patched. |
 | **Optional cleanup** | Remove superseded images after a healthy update; optionally prune dangling images. |
 | **Single static binary** | Under 10 MB, no runtime dependencies. No JVM, no Go runtime, no 100 MB image to manage your homelab. |
 

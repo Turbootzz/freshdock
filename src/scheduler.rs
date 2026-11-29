@@ -13,6 +13,9 @@
 //! Schedule state lives in memory only and is recomputed from `list_running`
 //! each tick: there is no backfill, so a window missed while the daemon was
 //! down simply fires at the next occurrence.
+//!
+//! After each tick the hourly stale-image sweep ([`crate::stale`]) runs, so a
+//! container updated in that tick is judged on its new image.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -35,6 +38,7 @@ use crate::notify::{Dispatcher, NotifyEvent};
 use crate::probe::{self, ProbeOutcome, ProbeTarget};
 use crate::registry::Registry;
 use crate::rollout::{self, AbortReason, RolloutConfig, RolloutReport, RolloutStep};
+use crate::stale::{self, StaleState};
 use crate::updater::RecreateOutcome;
 
 /// Tunables for the scheduler loop.
@@ -161,6 +165,7 @@ where
     let mut states: HashMap<String, ContainerState> = HashMap::new();
     let mut warned: HashSet<String> = HashSet::new();
     let mut failed: HashMap<String, String> = HashMap::new();
+    let mut stale_state = StaleState::default();
     let mut ticker = tokio::time::interval(cfg.tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let tick_shutdown = shutdown.clone();
@@ -178,6 +183,9 @@ where
                     break;
                 }
                 run_tick(docker, registry, cfg, clock, &now_provider, &mut states, &mut warned, &mut failed, &tick_shutdown, dispatcher, settings).await;
+                if !*tick_shutdown.borrow() {
+                    stale_pass(docker, now_provider(), settings, cfg.own_id_prefix.as_deref(), &mut stale_state, dispatcher).await;
+                }
             }
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
@@ -189,6 +197,25 @@ where
 
     info!("scheduler stopped");
     Ok(())
+}
+
+/// Run the hourly stale-image sweep and dispatch its digest, if any.
+async fn stale_pass<D: DockerCheck + Sync>(
+    docker: &D,
+    now: DateTime<Local>,
+    settings: ResolvedSettings,
+    own_id_prefix: Option<&str>,
+    state: &mut StaleState,
+    dispatcher: &Dispatcher,
+) {
+    let Some(digest) = stale::sweep(docker, now, settings, own_id_prefix, state).await else {
+        return;
+    };
+    let delivery = dispatcher.dispatch(&digest.event).await;
+    // Unrouted counts as reported (log-only); a total failure retries next sweep.
+    if delivery.subscribed == 0 || delivery.delivered > 0 {
+        state.mark_reported(&digest.containers, now);
+    }
 }
 
 /// One tick: list, parse, and process every due container sequentially. Never
@@ -867,6 +894,9 @@ mod tests {
             cleanup: false,
             hooks: crate::labels::LifecycleHooks::default(),
             auto_enabled: false,
+            stale_days: None,
+            invalid_stale_days: None,
+            notify_opted_out: false,
         }
     }
 
@@ -989,6 +1019,10 @@ mod tests {
         /// What `list_project` reports (#78). Empty means "not a compose
         /// project", which is what every pre-#78 test wants.
         project_members: Vec<crate::compose::ProjectMember>,
+        /// Image id to build timestamp, for the stale sweep (#112).
+        created: HashMap<String, chrono::DateTime<chrono::Utc>>,
+        /// Every image id the stale sweep asked a build date for.
+        created_asks: Mutex<Vec<String>>,
     }
 
     impl FakeNode {
@@ -1013,7 +1047,18 @@ mod tests {
                 health_state: ContainerRuntimeState::HealthHealthy,
                 hook_status: crate::docker::recreate::HookStatus::Completed { exit_code: 0 },
                 project_members: Vec::new(),
+                created: HashMap::new(),
+                created_asks: Mutex::new(Vec::new()),
             }
+        }
+        /// Record `image_id` as built at `at`.
+        fn with_created(mut self, image_id: &str, at: chrono::DateTime<chrono::Utc>) -> Self {
+            self.created.insert(image_id.to_owned(), at);
+            self
+        }
+        /// The image ids whose build date was asked for, in order.
+        fn created_asks(&self) -> Vec<String> {
+            self.created_asks.lock().unwrap().clone()
         }
         /// What the daemon reports for one image reference or id.
         fn with_image(self, key: &str, image: LocalImage) -> Self {
@@ -1128,6 +1173,13 @@ mod tests {
                 reference,
                 image_id: listed.image_id,
             })
+        }
+        async fn image_created(
+            &self,
+            image: &str,
+        ) -> Result<Option<chrono::DateTime<chrono::Utc>>, DockerError> {
+            self.created_asks.lock().unwrap().push(image.to_owned());
+            Ok(self.created.get(image).copied())
         }
     }
 
@@ -2464,6 +2516,23 @@ mod tests {
         )
     }
 
+    /// A dispatcher with one webhook target aimed at `uri`, subscribed to `triggers`.
+    fn webhook_dispatcher_for(uri: String, triggers: &[&str]) -> Dispatcher {
+        use crate::config::{NotificationConfig, NotificationTarget, Secret};
+        let mut targets = std::collections::HashMap::new();
+        targets.insert(
+            "hook".to_string(),
+            NotificationTarget::Webhook {
+                url: Secret::new(uri),
+                triggers: Some(triggers.iter().map(|t| (*t).to_owned()).collect()),
+            },
+        );
+        Dispatcher::from_config(
+            NotificationConfig { targets },
+            crate::http::client().expect("http client"),
+        )
+    }
+
     fn notifying_container(mode: &str, notify: bool) -> Vec<ContainerSummary> {
         vec![summary(
             "web",
@@ -3129,5 +3198,205 @@ mod tests {
         node.heal();
         one_tick_cfg(&node, &reg, &cfg(), ResolvedSettings::default(), &mut st).await;
         assert_eq!(node.creates(), 1, "the window still fires once it can");
+    }
+
+    // --- stale image alerts (issue #112) ---
+
+    /// An enabled `web` container in `mode` on `image_id`, with no notify label.
+    fn stale_web(image_id: &str, mode: &str) -> Vec<ContainerSummary> {
+        let labels = &[("freshdock.enable", "true"), ("freshdock.mode", mode)];
+        vec![with_image_id(
+            with_id(summary("web", "alpine:3.19", labels), "c1"),
+            image_id,
+        )]
+    }
+
+    /// A 60-day fleet-wide stale threshold.
+    fn stale_settings() -> ResolvedSettings {
+        ResolvedSettings {
+            stale_days: Some(60),
+            ..Default::default()
+        }
+    }
+
+    /// `days` before the fixed [`now`], in UTC.
+    fn days_before_now(days: i64) -> chrono::DateTime<chrono::Utc> {
+        now().to_utc() - TimeDelta::days(days)
+    }
+
+    /// Drive `run_with` through its first tick and stale pass, then stop it.
+    async fn run_until_stale_pass(
+        node: &FakeNode,
+        reg: &FakeRegistry,
+        dispatcher: &Dispatcher,
+        settings: ResolvedSettings,
+    ) {
+        let (tx, rx) = watch::channel(false);
+        let cfg = cfg();
+        let stop = async {
+            while node.created_asks().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tx.send(true).unwrap();
+        };
+        let run = run_with(node, reg, &cfg, &TokioClock, now, rx, dispatcher, settings);
+        let (res, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, stop) })
+                .await
+                .expect("the stale pass runs after the first tick");
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stale_image_is_announced_through_the_dispatcher() {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .and(body_partial_json(
+                json!({"event": "stale", "container": "web"}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // No freshdock.notify label: the threshold is the opt-in.
+        let node = FakeNode::new(stale_web(OLD_ID, "watch"), DIG_A)
+            .with_created(OLD_ID, days_before_now(90));
+        let reg = FakeRegistry::new(DIG_A);
+        run_until_stale_pass(
+            &node,
+            &reg,
+            &webhook_dispatcher(server.uri()),
+            stale_settings(),
+        )
+        .await;
+        assert_eq!(node.created_asks(), [OLD_ID]);
+    }
+
+    #[tokio::test]
+    async fn a_container_updated_this_tick_is_not_reported_stale() {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let node = FakeNode::new(stale_web(OLD_ID, "live"), DIG_A)
+            .with_image("alpine:3.19", image(OLD_ID, &[&format!("alpine@{DIG_A}")]))
+            .on_pull("alpine:3.19", image(NEW_ID, &[&format!("alpine@{DIG_B}")]))
+            .with_created(OLD_ID, days_before_now(400))
+            .with_created(NEW_ID, days_before_now(2));
+        let reg = FakeRegistry::new(DIG_B);
+        run_until_stale_pass(
+            &node,
+            &reg,
+            &webhook_dispatcher(server.uri()),
+            stale_settings(),
+        )
+        .await;
+        assert_eq!(node.creates(), 1, "the tick updated the container");
+        assert_eq!(
+            node.created_asks(),
+            [NEW_ID],
+            "the sweep judged the new image, not the old one"
+        );
+    }
+
+    /// A mock webhook that answers every POST with `status`, expecting `times` calls.
+    async fn stale_hook(status: u16, times: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("POST"))
+            .and(body_partial_json(json!({"event": "stale"})))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(times)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// One stale pass over `node` at `hours` after [`now`].
+    async fn stale_pass_at(
+        node: &FakeNode,
+        hours: i64,
+        state: &mut StaleState,
+        dispatcher: &Dispatcher,
+    ) {
+        let at = now() + TimeDelta::hours(hours);
+        stale_pass(node, at, stale_settings(), None, state, dispatcher).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_stale_delivery_is_retried_and_a_delivered_one_is_not() {
+        let down = stale_hook(500, 1).await;
+        let up = stale_hook(204, 1).await;
+        let node = FakeNode::new(stale_web(OLD_ID, "watch"), DIG_A)
+            .with_created(OLD_ID, days_before_now(90));
+        let mut state = StaleState::default();
+
+        stale_pass_at(&node, 0, &mut state, &webhook_dispatcher(down.uri())).await;
+        let up_dispatcher = webhook_dispatcher(up.uri());
+        stale_pass_at(&node, 1, &mut state, &up_dispatcher).await;
+        stale_pass_at(&node, 2, &mut state, &up_dispatcher).await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_digest_no_target_subscribes_to_counts_as_reported() {
+        let unrouted = stale_hook(204, 0).await;
+        let later = stale_hook(204, 0).await;
+        let node = FakeNode::new(stale_web(OLD_ID, "watch"), DIG_A)
+            .with_created(OLD_ID, days_before_now(90));
+        let mut state = StaleState::default();
+
+        let failures_only = webhook_dispatcher_for(unrouted.uri(), &["failed"]);
+        stale_pass_at(&node, 0, &mut state, &failures_only).await;
+        stale_pass_at(&node, 1, &mut state, &webhook_dispatcher(later.uri())).await;
+    }
+
+    #[tokio::test]
+    async fn an_invalid_stale_label_never_blocks_an_update_and_warns_once() {
+        let labels = &[
+            ("freshdock.enable", "true"),
+            ("freshdock.mode", "live"),
+            ("freshdock.stale-days", "sixty"),
+        ];
+        let node = FakeNode::new(vec![summary("web", "alpine:3.19", labels)], DIG_A);
+        one_tick(&node, &FakeRegistry::new(DIG_B)).await;
+        assert_eq!(node.creates(), 1, "the update still runs");
+
+        let mut state = StaleState::default();
+        let out = capture_logs(async {
+            for hours in [0, 1, 2] {
+                stale_pass_at(&node, hours, &mut state, &Dispatcher::noop()).await;
+            }
+        })
+        .await;
+        assert_eq!(out.matches("freshdock.stale-days").count(), 1, "{out}");
+        assert!(out.contains("sixty"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_stale_listing_only_warns_when_a_fleet_threshold_is_set() {
+        let node = FakeNode::failing();
+        for (stale_days, warns) in [(None, false), (Some(60), true)] {
+            let settings = ResolvedSettings {
+                stale_days,
+                ..Default::default()
+            };
+            let out = capture_logs(async {
+                let mut state = StaleState::default();
+                stale_pass(
+                    &node,
+                    now(),
+                    settings,
+                    None,
+                    &mut state,
+                    &Dispatcher::noop(),
+                )
+                .await;
+            })
+            .await;
+            assert_eq!(out.contains("stale: list_running failed"), warns, "{out}");
+        }
     }
 }

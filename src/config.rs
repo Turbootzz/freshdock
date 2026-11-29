@@ -109,6 +109,12 @@ pub struct Settings {
     /// and its dependents on the old image, so a slow one needs room here.
     #[serde(default)]
     pub one_shot_timeout: Option<u64>,
+    /// Alert when a running image is this many days old (issue #112); unset or `0` is off.
+    #[serde(default)]
+    pub stale_days: Option<u32>,
+    /// Minimum days between two stale alerts for the same container.
+    #[serde(default)]
+    pub stale_reminder_days: Option<u32>,
 }
 
 /// Validated [`Settings`], ready for the commands. `Copy` so it threads cheaply
@@ -122,7 +128,12 @@ pub struct ResolvedSettings {
     pub notify_all: bool,
     pub compose_aware: bool,
     pub one_shot_timeout: Duration,
+    pub stale_days: Option<u32>,
+    pub stale_reminder_days: u32,
 }
+
+/// Days between two stale alerts for one container when unset.
+pub const DEFAULT_STALE_REMINDER_DAYS: u32 = 7;
 
 /// Hand-written so `compose_aware` keeps its non-`false` default here too; a
 /// derived one would quietly disagree with [`resolve_settings`].
@@ -136,21 +147,23 @@ impl Default for ResolvedSettings {
             notify_all: false,
             compose_aware: true,
             one_shot_timeout: DEFAULT_ONE_SHOT_TIMEOUT,
+            stale_days: None,
+            stale_reminder_days: DEFAULT_STALE_REMINDER_DAYS,
         }
     }
 }
 
 impl ResolvedSettings {
     /// The label-parsing defaults this implies (mode, cleanup, watch_all,
-    /// notify_all).
-    /// `prune_dangling` is not a label concept, so it is not part of
-    /// [`PolicyDefaults`].
+    /// notify_all, stale_days). `prune_dangling` is not a label concept, so it
+    /// is not part of [`PolicyDefaults`].
     pub fn policy_defaults(&self) -> PolicyDefaults {
         PolicyDefaults {
             mode: self.default_mode,
             cleanup: self.cleanup,
             watch_all: self.watch_all,
             notify_all: self.notify_all,
+            stale_days: self.stale_days,
         }
     }
 }
@@ -173,10 +186,9 @@ fn parse_env_bool(var: &str, raw: &str) -> Option<bool> {
     }
 }
 
-/// Overlay `FRESHDOCK_DEFAULT_MODE` / `FRESHDOCK_CLEANUP` /
-/// `FRESHDOCK_PRUNE_DANGLING` / `FRESHDOCK_WATCH_ALL` / `FRESHDOCK_NOTIFY_ALL` /
-/// `FRESHDOCK_COMPOSE_AWARE` onto the `[settings]`
-/// table (env wins per field,
+/// Overlay the `[settings]` env vars (`FRESHDOCK_DEFAULT_MODE`, `_CLEANUP`,
+/// `_PRUNE_DANGLING`, `_WATCH_ALL`, `_NOTIFY_ALL`, `_COMPOSE_AWARE`,
+/// `_ONE_SHOT_TIMEOUT`, `_STALE_DAYS`, `_STALE_REMINDER_DAYS`) onto the table (env wins per field,
 /// like the registry overlay), then validate. An invalid value is a warning,
 /// not a hard error: the next layer (file value, then built-in default)
 /// applies, so one typo can't stop the daemon from starting.
@@ -231,6 +243,20 @@ where
                     "ignoring invalid FRESHDOCK_ONE_SHOT_TIMEOUT (expected a whole number of seconds)"
                 ),
             },
+            "FRESHDOCK_STALE_DAYS" => match value.trim().parse::<u32>() {
+                Ok(days) => settings.stale_days = Some(days),
+                Err(_) => warn!(
+                    value = %value,
+                    "ignoring invalid FRESHDOCK_STALE_DAYS (expected a whole number of days)"
+                ),
+            },
+            "FRESHDOCK_STALE_REMINDER_DAYS" => match value.trim().parse::<u32>() {
+                Ok(days) if days > 0 => settings.stale_reminder_days = Some(days),
+                _ => warn!(
+                    value = %value,
+                    "ignoring invalid FRESHDOCK_STALE_REMINDER_DAYS (expected a whole number of days, at least 1)"
+                ),
+            },
             _ => {}
         }
     }
@@ -248,6 +274,17 @@ where
             }
         },
     };
+    let stale_reminder_days = match settings.stale_reminder_days {
+        None => DEFAULT_STALE_REMINDER_DAYS,
+        Some(0) => {
+            warn!(
+                default = DEFAULT_STALE_REMINDER_DAYS,
+                "ignoring stale_reminder_days = 0 (expected at least 1 day); using the default"
+            );
+            DEFAULT_STALE_REMINDER_DAYS
+        }
+        Some(days) => days,
+    };
     ResolvedSettings {
         default_mode,
         cleanup: settings.cleanup,
@@ -258,6 +295,8 @@ where
         one_shot_timeout: settings
             .one_shot_timeout
             .map_or(DEFAULT_ONE_SHOT_TIMEOUT, Duration::from_secs),
+        stale_days: settings.stale_days.filter(|days| *days > 0),
+        stale_reminder_days,
     }
 }
 
@@ -450,7 +489,7 @@ pub enum ConfigError {
 }
 
 /// Env names freshdock reads on their own (no `<NAME>` component).
-const PLAIN_ENV_NAMES: [&str; 12] = [
+const PLAIN_ENV_NAMES: [&str; 14] = [
     "CONFIG",
     "INTERVAL",
     "TICK",
@@ -462,6 +501,8 @@ const PLAIN_ENV_NAMES: [&str; 12] = [
     "NOTIFY_ALL",
     "COMPOSE_AWARE",
     "ONE_SHOT_TIMEOUT",
+    "STALE_DAYS",
+    "STALE_REMINDER_DAYS",
     "LIVE_REQUIRED",
 ];
 
@@ -596,10 +637,8 @@ impl Config {
     }
 
     /// Load the config: read `path` (or the default `./freshdock.toml` when
-    /// `path` is `None`), then overlay `FRESHDOCK_REGISTRY_*` /
-    /// `FRESHDOCK_NOTIFY_*` / `FRESHDOCK_DEFAULT_MODE` / `FRESHDOCK_CLEANUP` /
-    /// `FRESHDOCK_PRUNE_DANGLING` / `FRESHDOCK_WATCH_ALL` / `FRESHDOCK_NOTIFY_ALL` /
-    /// `FRESHDOCK_COMPOSE_AWARE` / `FRESHDOCK_ONE_SHOT_TIMEOUT` env vars on top.
+    /// `path` is `None`), then overlay the `FRESHDOCK_REGISTRY_*`,
+    /// `FRESHDOCK_NOTIFY_*`, and `[settings]` env vars on top.
     ///
     /// An *explicit* path that doesn't exist is an error; a missing *default*
     /// file is not (it just yields env-only / empty config).
@@ -668,7 +707,7 @@ shoutrrr-style URL, with an optional trigger filter:\n  FRESHDOCK_NOTIFY_<NAME>_
 telegram://token@telegram?chats=id | smtp://user:pass@host[:port]/?from=a&to=b&tls=starttls|implicit|none | \
 gotify://host[:port][/path]/token[?priority=N&disabletls=yes] | slack://hook:token@webhook | \
 https://host/hook\n  \
-FRESHDOCK_NOTIFY_<NAME>_TRIGGERS     comma list of available,succeeded,failed (default all)\nA target's secret may \
+FRESHDOCK_NOTIFY_<NAME>_TRIGGERS     comma list of available,succeeded,failed,stale (default all)\nA target's secret may \
 also be overridden on its own (<NAME> is the [notifications.<NAME>] table name, upper-cased with '-' as '_'):\n  \
 FRESHDOCK_NOTIFY_<NAME>_BOT_TOKEN    (telegram)\n  \
 FRESHDOCK_NOTIFY_<NAME>_PASSWORD     (smtp)\n  \
@@ -679,7 +718,9 @@ FRESHDOCK_CLEANUP                    true/false/1/0\n  FRESHDOCK_PRUNE_DANGLING 
 FRESHDOCK_WATCH_ALL                  true/false/1/0 (watch every container unless it opts out)\n  \
 FRESHDOCK_NOTIFY_ALL                 true/false/1/0 (every enabled container notifies unless freshdock.notify=false)\n  \
 FRESHDOCK_COMPOSE_AWARE              true/false/1/0 (roll a compose project out as one unit; on by default)\n  \
-FRESHDOCK_ONE_SHOT_TIMEOUT           seconds a compose one-shot may run before a rollout gives up (default 600)\n\
+FRESHDOCK_ONE_SHOT_TIMEOUT           seconds a compose one-shot may run before a rollout gives up (default 600)\n  \
+FRESHDOCK_STALE_DAYS                 alert when a running image is this many days old (unset or 0: off)\n  \
+FRESHDOCK_STALE_REMINDER_DAYS        days between stale alerts for one container (default 7)\n\
 Run flags have env forms too, the flag winning: FRESHDOCK_INTERVAL, FRESHDOCK_TICK, FRESHDOCK_STOP_TIMEOUT \
 (see `freshdock run --help`).\nNO_COLOR (any non-empty value) disables colored output.\nFRESHDOCK_CONFIG \
 sets the config file path.";
@@ -1280,6 +1321,8 @@ mod tests {
             "FRESHDOCK_WATCH_ALL",
             "FRESHDOCK_COMPOSE_AWARE",
             "FRESHDOCK_ONE_SHOT_TIMEOUT",
+            "FRESHDOCK_STALE_DAYS",
+            "FRESHDOCK_STALE_REMINDER_DAYS",
             "FRESHDOCK_LIVE_REQUIRED",
             "FRESHDOCK_REGISTRY_GHCR_USERNAME",
             "FRESHDOCK_REGISTRY_GHCR_TOKEN",
@@ -2854,6 +2897,86 @@ mod tests {
                 .notify_all
         );
         assert!(!ResolvedSettings::default().policy_defaults().notify_all);
+    }
+
+    #[test]
+    fn stale_settings_parse_from_the_file() {
+        let cfg =
+            Config::from_toml("[settings]\nstale_days = 60\nstale_reminder_days = 14\n").unwrap();
+        let resolved = resolve_settings(cfg.settings, env(&[]));
+        assert_eq!(resolved.stale_days, Some(60));
+        assert_eq!(resolved.stale_reminder_days, 14);
+        assert_eq!(resolved.policy_defaults().stale_days, Some(60));
+    }
+
+    #[test]
+    fn stale_env_vars_override_the_file() {
+        let cfg =
+            Config::from_toml("[settings]\nstale_days = 60\nstale_reminder_days = 14\n").unwrap();
+        let resolved = resolve_settings(
+            cfg.settings,
+            env(&[
+                ("FRESHDOCK_STALE_DAYS", "90"),
+                ("FRESHDOCK_STALE_REMINDER_DAYS", " 3 "),
+            ]),
+        );
+        assert_eq!(resolved.stale_days, Some(90));
+        assert_eq!(resolved.stale_reminder_days, 3);
+    }
+
+    #[test]
+    fn an_invalid_stale_env_value_keeps_the_file_value() {
+        let cfg =
+            Config::from_toml("[settings]\nstale_days = 60\nstale_reminder_days = 14\n").unwrap();
+        let resolved = resolve_settings(
+            cfg.settings,
+            env(&[
+                ("FRESHDOCK_STALE_DAYS", "two months"),
+                ("FRESHDOCK_STALE_REMINDER_DAYS", "-1"),
+            ]),
+        );
+        assert_eq!(resolved.stale_days, Some(60));
+        assert_eq!(resolved.stale_reminder_days, 14);
+    }
+
+    #[test]
+    fn stale_is_off_by_default_with_a_weekly_reminder() {
+        let resolved = resolve_settings(Config::default().settings, env(&[]));
+        assert_eq!(resolved.stale_days, None);
+        assert_eq!(resolved.stale_reminder_days, DEFAULT_STALE_REMINDER_DAYS);
+        assert_eq!(ResolvedSettings::default().stale_days, None);
+        assert_eq!(
+            ResolvedSettings::default().stale_reminder_days,
+            DEFAULT_STALE_REMINDER_DAYS
+        );
+        assert_eq!(DEFAULT_STALE_REMINDER_DAYS, 7);
+    }
+
+    #[test]
+    fn a_zero_stale_days_is_off() {
+        let cfg = Config::from_toml("[settings]\nstale_days = 0\n").unwrap();
+        assert_eq!(resolve_settings(cfg.settings, env(&[])).stale_days, None);
+
+        let cfg = Config::from_toml("[settings]\nstale_days = 60\n").unwrap();
+        let resolved = resolve_settings(cfg.settings, env(&[("FRESHDOCK_STALE_DAYS", "0")]));
+        assert_eq!(resolved.stale_days, None, "env 0 turns a file value off");
+    }
+
+    #[test]
+    fn a_zero_env_reminder_keeps_the_file_value() {
+        let cfg = Config::from_toml("[settings]\nstale_reminder_days = 14\n").unwrap();
+        let resolved =
+            resolve_settings(cfg.settings, env(&[("FRESHDOCK_STALE_REMINDER_DAYS", "0")]));
+        assert_eq!(resolved.stale_reminder_days, 14);
+    }
+
+    #[test]
+    fn a_zero_reminder_falls_back_to_the_default() {
+        let cfg = Config::from_toml("[settings]\nstale_reminder_days = 0\n").unwrap();
+        assert_eq!(
+            resolve_settings(cfg.settings, env(&[])).stale_reminder_days,
+            DEFAULT_STALE_REMINDER_DAYS
+        );
     }
 
     #[test]

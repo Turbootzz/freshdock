@@ -108,3 +108,48 @@ one-shot services the project waits on are re-run first, the rest follow in
 `depends_on` order, and the whole project is checked once rather than container by
 container. A project holding only the container that triggered it keeps the
 ordinary path. See [Compose projects](compose.md).
+
+## Stale image alerts
+
+An opt-in check, separate from updates, for a container that has been running the
+same old image for months.
+
+| | |
+|---|---|
+| Turn it on | `FRESHDOCK_STALE_DAYS=60` or `[settings] stale_days = 60`. Unset or `0` is off. |
+| What is measured | The build date (`Created`) of the image the container runs, read from the local daemon. Nothing is fetched from a registry. |
+| Who is checked | Every enabled container whose mode is not `off`: `live`, `watch`, the calendar modes, and digest-pinned containers alike. Under `watch_all`, freshdock's own container is skipped unless labelled explicitly. |
+| Per container | `freshdock.stale-days=<days>` overrides the fleet threshold, or turns the check on for that container alone. `freshdock.stale-days=0` or `freshdock.notify=false` excludes it. An invalid value turns the check off for that container and logs one warning; updates are unaffected. |
+| Cadence | At most one sweep an hour, right after a scheduler tick, so a container updated in that tick is judged on its new image. |
+| Message | One [`stale`](notifications.md#stale-image-alerts) notification per sweep for every container due a reminder, listing the first 20. `freshdock.notify=true` is not needed. |
+| Reminders | At most once every `stale_reminder_days` per container (default 7, `FRESHDOCK_STALE_REMINDER_DAYS`). If targets subscribe to `stale` and every delivery fails, the message is retried at the next sweep. Once the container runs an image younger than its threshold, the reminder is cleared, so it is reported at once if it goes stale again. |
+| Restarts | Reminder state is in memory, so a restarted daemon sends the current list once more. |
+| Skipped | An image with no build date, or one dated before 2013 (reproducible builds often stamp 1970 or 1980). |
+
+Things to know:
+
+- The build date is not the publish date. An old build pushed under a new tag keeps
+  its old date.
+- A `nightly`, `weekly` or `monthly` container can be reported shortly before its
+  window applies a pending update.
+- `off` containers are not checked. To audit a container without ever updating it,
+  use `freshdock.mode=watch`.
+
+### Per-project thresholds
+
+There is no per-project setting; put the label on each service. A YAML anchor keeps
+it in one place:
+
+```yaml
+x-freshdock: &freshdock
+  freshdock.enable: "true"
+  freshdock.stale-days: "30"
+
+services:
+  api:
+    image: ghcr.io/example/api:1.4
+    labels: *freshdock
+  worker:
+    image: ghcr.io/example/worker:1.4
+    labels: *freshdock
+```
