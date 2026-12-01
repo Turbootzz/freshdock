@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: taiki-e/install-action@v2.90.10
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-deny@0.19.4
 
@@ -81,7 +81,7 @@ jobs:
       - name: Assert Docker daemon is up
         run: docker version
 
-      - uses: taiki-e/install-action@v2.90.10
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
 
@@ -110,7 +110,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: taiki-e/install-action@v2.90.10
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
 
