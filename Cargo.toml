@@ -25,7 +25,7 @@ url = "2"
 percent-encoding = "2"
 # Registry auth in the config.json handed to `nerdctl pull`. Already in-tree
 # (0.22) through dependencies, so no new version for cargo-deny.
-base64 = "0.22"
+base64 = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
