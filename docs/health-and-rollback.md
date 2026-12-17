@@ -23,9 +23,25 @@ The recreated container preserves the original config (networks, volumes, env, c
 user, and so on); a dedicated round-trip test asserts the inspected config comes back
 byte-identical.
 
-One exception: a hostname Docker assigned itself (the old container's short id)
-is not copied. The new container gets its own id as hostname, exactly as
-`docker compose up` would give it. A hostname you set explicitly is preserved.
+Two exceptions:
+
+- **The new image's own settings apply.** Docker reports a container's config
+  with its image's merged in: `ENV`, `LABEL`, `ENTRYPOINT`, `CMD`, `WORKDIR`,
+  `USER`, `STOPSIGNAL` and `HEALTHCHECK`. freshdock reads the config of the image
+  the container runs and leaves out every value that is that image's own, so the
+  updated container gets the new image's values, as `docker compose up` would,
+  and a variable or label only the old image set goes with it. What you set
+  yourself (`-e`, `--label`, a compose `command:`, an `--entrypoint`) is kept,
+  even where it overrides the image. A value you set equal to the image's own
+  counts as the image's, and follows the new image. If the image's config can't
+  be read, everything is carried over and the log says so. A container that
+  freshdock 1.8.0 or older updated may still carry an older image's values as if
+  they were its own; create it once more yourself (`docker compose up -d
+  --force-recreate`) to clear them. The image's `EXPOSE` and `VOLUME` are
+  carried over as they are: a published port depends on its exposed port.
+- **A hostname Docker assigned itself** (the old container's short id) is not
+  copied. The new container gets its own id as hostname, exactly as
+  `docker compose up` would give it. A hostname you set explicitly is preserved.
 
 ## Health verdicts
 
