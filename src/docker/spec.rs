@@ -242,10 +242,17 @@ fn without_image_defaults(cfg: &ContainerConfig, image: Option<&ImageConfig>) ->
     fn same_str(a: Option<&str>, b: Option<&str>) -> bool {
         a.unwrap_or_default() == b.unwrap_or_default()
     }
+    fn key(var: &str) -> &str {
+        var.split_once('=').map_or(var, |(k, _)| k)
+    }
 
     if let Some(env) = &mut cfg.env {
         let image_env = image.env.as_deref().unwrap_or_default();
-        env.retain(|var| !image_env.contains(var));
+        // A variable set twice is kept whole: the daemon passes both entries
+        // on, and which one wins is up to the program in the container.
+        let all = env.clone();
+        let set_twice = |var: &str| all.iter().filter(|v| key(v) == key(var)).count() > 1;
+        env.retain(|var| !image_env.contains(var) || set_twice(var));
     }
     if let (Some(labels), Some(image_labels)) = (&mut cfg.labels, &image.labels) {
         labels.retain(|k, v| image_labels.get(k) != Some(v));
@@ -506,6 +513,29 @@ mod tests {
                 .unwrap()
                 .contains_key("org.opencontainers.image.version"),
             "only the create leaves them out; the spec itself still has every label"
+        );
+    }
+
+    #[test]
+    fn create_body_keeps_a_variable_set_twice_as_it_is() {
+        // `--env-file` with `PATH=/custom` and `-e PATH=/usr/bin`: both reach
+        // the container, so dropping only the image's would change PATH.
+        let container = ContainerConfig {
+            env: strings(&[
+                "PATH=/custom",
+                "DB_HOST=db",
+                "PATH=/usr/bin",
+                "APP_VERSION=1.0.0",
+            ]),
+            ..container_on_old_image()
+        };
+        let body = spec_on(container)
+            .to_create_body_over("app:latest", Some(&old_image()))
+            .unwrap();
+
+        assert_eq!(
+            body.env,
+            strings(&["PATH=/custom", "DB_HOST=db", "PATH=/usr/bin"])
         );
     }
 
