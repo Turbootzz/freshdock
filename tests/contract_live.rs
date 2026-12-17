@@ -936,8 +936,14 @@ async fn a_pre_update_hook_exiting_75_defers_the_update() {
 // --- image cleanup ---
 
 /// Point [`MOVING_IMAGE`] at an image committed from the real one, so nothing
-/// else references it. Teardown is registered before the tag moves.
-async fn seed_superseded_image(docker: &Docker, prefix: &str, cleanup: &mut Cleanup) -> String {
+/// else references it. Teardown is registered before the tag moves. `config`
+/// is merged over the real image's, for settings only the superseded one has.
+async fn seed_superseded_image(
+    docker: &Docker,
+    prefix: &str,
+    cleanup: &mut Cleanup,
+    config: ContainerConfig,
+) -> String {
     match docker
         .inspect_image(MOVING_IMAGE)
         .await
@@ -973,7 +979,7 @@ async fn seed_superseded_image(docker: &Docker, prefix: &str, cleanup: &mut Clea
                 .repo(prefix)
                 .tag("superseded")
                 .build(),
-            ContainerConfig::default(),
+            config,
         )
         .await
         .expect("commit the seed container")
@@ -1028,7 +1034,8 @@ async fn image_cleanup_removes_the_superseded_image_only_when_opted_in() {
     let prefix = format!("fd-live-clean-{}", now_nanos());
     let mut cleanup = Cleanup::new(&prefix);
     let host_images = image_ids(&docker).await;
-    let superseded = seed_superseded_image(&docker, &prefix, &mut cleanup).await;
+    let superseded =
+        seed_superseded_image(&docker, &prefix, &mut cleanup, ContainerConfig::default()).await;
 
     let kept = format!("{prefix}-kept");
     spawn(&docker, &kept, cleanup_body(None)).await;
@@ -1055,6 +1062,75 @@ async fn image_cleanup_removes_the_superseded_image_only_when_opted_in() {
     assert!(
         docker.inspect_image(&superseded).await.is_err(),
         "freshdock.cleanup=true must remove the image the replaced container ran"
+    );
+}
+
+/// An update leaves what the old image set to the new one and keeps what the
+/// container set itself (#129). The superseded image has a variable and a label
+/// the real one lacks, so after the update neither may be left.
+#[tokio::test]
+#[ignore = "needs-docker"]
+async fn an_update_drops_what_only_the_old_image_set() {
+    let Some(docker) = connect_or_skip().await else {
+        return;
+    };
+    let prefix = format!("fd-live-imgcfg-{}", now_nanos());
+    let mut cleanup = Cleanup::new(&prefix);
+    let host_images = image_ids(&docker).await;
+    seed_superseded_image(
+        &docker,
+        &prefix,
+        &mut cleanup,
+        ContainerConfig {
+            env: Some(vec!["FD_IMAGE_ONLY=old".to_owned()]),
+            labels: Some(HashMap::from([(
+                "fd.image-only".to_owned(),
+                "old".to_owned(),
+            )])),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let name = format!("{prefix}-app");
+    let mut body = cleanup_body(None);
+    body.env = Some(vec!["FD_OWN=kept".to_owned()]);
+    spawn(&docker, &name, body).await;
+    let before = inspect(&docker, &name).await.config.expect("config");
+    assert!(
+        before
+            .env
+            .unwrap_or_default()
+            .contains(&"FD_IMAGE_ONLY=old".to_owned()),
+        "the seed must give the container the old image's variable"
+    );
+
+    let output = recreate(&name);
+    assert_contains(&output, &format!("recreated {name}: healthy"), "update");
+    let pulled = image_id(&docker, MOVING_IMAGE).await;
+    if !host_images.contains(&pulled) {
+        cleanup.images.push(pulled);
+    }
+
+    let after = inspect(&docker, &name).await.config.expect("config");
+    let env = after.env.unwrap_or_default();
+    assert!(
+        !env.iter().any(|v| v.starts_with("FD_IMAGE_ONLY=")),
+        "the old image's variable must not outlive the update: {env:?}"
+    );
+    assert!(
+        env.contains(&"FD_OWN=kept".to_owned()),
+        "the container's own variable must stay: {env:?}"
+    );
+    let labels = after.labels.unwrap_or_default();
+    assert!(
+        !labels.contains_key("fd.image-only"),
+        "the old image's label must not outlive the update: {labels:?}"
+    );
+    assert_eq!(
+        labels.get("freshdock.enable").map(String::as_str),
+        Some("true"),
+        "the container's own labels must stay"
     );
 }
 
