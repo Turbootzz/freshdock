@@ -49,6 +49,10 @@ jobs:
 
       - name: Build (${{ matrix.target }})
         uses: houseabsolute/actions-rust-cross@v1
+        env:
+          # The runner's GCC defaults to x86-64-v3, so C dependencies (aws-lc)
+          # would crash with SIGILL on CPUs without AVX2.
+          CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64"
         with:
           target: ${{ matrix.target }}
           args: --release --locked
