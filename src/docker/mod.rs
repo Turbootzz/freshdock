@@ -294,7 +294,8 @@ impl Docker {
         spec: &ContainerSpec,
         new_image: &str,
     ) -> Result<String, DockerError> {
-        let body = spec.to_create_body(new_image)?;
+        let old_image = self.config_of_running_image(spec).await;
+        let body = spec.to_create_body_over(new_image, old_image.as_ref())?;
         let opts = bollard::query_parameters::CreateContainerOptionsBuilder::new()
             .name(name)
             .build();

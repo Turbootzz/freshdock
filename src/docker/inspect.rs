@@ -1,4 +1,6 @@
+use bollard::models::ImageConfig;
 use chrono::{DateTime, Utc};
+use tracing::warn;
 
 use super::DockerError;
 use super::check::LocalImage;
@@ -10,6 +12,34 @@ impl super::Docker {
     pub async fn inspect_container_spec(&self, name: &str) -> Result<ContainerSpec, DockerError> {
         let resp = self.client.inspect_container(name, None).await?;
         Ok(ContainerSpec::from_inspect(resp)?)
+    }
+
+    /// The config of the image `spec`'s container runs, so a re-create leaves
+    /// that image's settings to the new one (#129). `None` when it can't be
+    /// read: then everything is carried over.
+    pub(crate) async fn config_of_running_image(
+        &self,
+        spec: &ContainerSpec,
+    ) -> Option<ImageConfig> {
+        let read = match spec.image_id.as_deref() {
+            Some(id) => self
+                .client
+                .inspect_image(id)
+                .await
+                .map(|image| image.config),
+            None => Ok(None),
+        };
+        match read {
+            Ok(Some(config)) => Some(config),
+            other => {
+                let error = other.err().map(|e| e.to_string());
+                warn!(
+                    container = %spec.name, image = ?spec.image_id, error = ?error,
+                    "could not read the config of the image the container runs; the re-create carries its settings over as the container's own"
+                );
+                None
+            }
+        }
     }
 
     /// One local image: its id and the `repo@sha256:...` digests it carries.
