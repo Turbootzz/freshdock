@@ -7,6 +7,7 @@
 //! token caching, basic-auth forwarding) are locked in.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use freshdock::config::{Config, CredentialStore, build_store};
 use freshdock::registry::digest::OciRegistry;
@@ -416,6 +417,86 @@ async fn unreachable_endpoint_surfaces_as_network_unavailable() {
         .fetch_digest(&ImageRef::parse("alpine"))
         .await
         .expect_err("unreachable endpoint must error");
+    assert!(
+        matches!(err, RegistryError::NetworkUnavailable(_)),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_digest_routes_through_configured_proxy_when_origin_is_unreachable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy = MockServer::start().await;
+    drop(listener);
+    let dead = format!("http://127.0.0.1:{port}");
+
+    let challenge = format!(r#"Bearer realm="{dead}/token",service="registry.docker.io""#);
+    Mock::given(method("HEAD"))
+        .and(path("/v2/library/alpine/manifests/latest"))
+        .and(NoAuthHeader)
+        .respond_with(
+            ResponseTemplate::new(401).insert_header("www-authenticate", challenge.as_str()),
+        )
+        .mount(&proxy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"token": "test-token"})))
+        .mount(&proxy)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/library/alpine/manifests/latest"))
+        .and(header("authorization", "Bearer test-token"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("docker-content-digest", SAMPLE_DIGEST),
+        )
+        .mount(&proxy)
+        .await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(proxy.uri()).unwrap())
+        .build()
+        .unwrap();
+    let registry = OciRegistry::with_base_url(client, Arc::new(CredentialStore::default()), &dead);
+    let digest = registry
+        .fetch_digest(&ImageRef::parse("alpine"))
+        .await
+        .expect("proxy should route registry requests when origin is unreachable");
+    assert_eq!(digest.0, SAMPLE_DIGEST);
+}
+
+/// A listener whose accept queue is full, so a new connect never completes.
+async fn unanswered_listener() -> (tokio::net::TcpListener, Vec<std::net::TcpStream>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fill = (0..4)
+        .filter_map(|_| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
+        })
+        .collect();
+    (listener, fill)
+}
+
+#[tokio::test]
+async fn connect_timeout_surfaces_as_network_unavailable() {
+    let (listener, _fill) = unanswered_listener().await;
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let registry = OciRegistry::with_base_url(client, Arc::new(CredentialStore::default()), &url);
+    let err = registry
+        .fetch_digest(&ImageRef::parse("alpine"))
+        .await
+        .expect_err("connect timeout must error");
     assert!(
         matches!(err, RegistryError::NetworkUnavailable(_)),
         "got {err:?}"
