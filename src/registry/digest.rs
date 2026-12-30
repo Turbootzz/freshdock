@@ -1,20 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
-use tokio::net::TcpStream;
-use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use super::auth::{CachedToken, parse_www_authenticate};
 use super::{Digest, ImageRef, Registry, RegistryError};
 use crate::config::{CredentialStore, canonicalize_host};
 use crate::http::HttpError;
-
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const ACCEPT_MANIFESTS: &str = "application/vnd.docker.distribution.manifest.v2+json, \
      application/vnd.oci.image.manifest.v1+json, \
@@ -36,40 +32,30 @@ impl TokenResponse {
     }
 }
 
-/// A registry API base URL plus its preflight authority. Used to point the
-/// registry at a mock server in tests; production derives the base per image
-/// host via [`base_for_host`].
+/// A registry API base URL. Used to point the registry at a mock server in
+/// tests; production derives the base per image host via [`base_for_host`].
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     registry_base: String,
-    registry_authority: String,
 }
 
 impl Endpoints {
     pub fn new(registry_base: impl Into<String>) -> Result<Self, RegistryError> {
         let registry_base = normalize(registry_base.into())?;
-        let registry_authority = authority_of(&registry_base)?;
-        Ok(Self {
-            registry_base,
-            registry_authority,
-        })
+        Ok(Self { registry_base })
     }
 }
 
 fn normalize(s: String) -> Result<String, RegistryError> {
     let trimmed = s.trim_end_matches('/').to_string();
-    Url::parse(&trimmed).map_err(|e| RegistryError::InvalidEndpoint(format!("{trimmed}: {e}")))?;
+    let url = Url::parse(&trimmed)
+        .map_err(|e| RegistryError::InvalidEndpoint(format!("{trimmed}: {e}")))?;
+    if url.host_str().is_none() {
+        return Err(RegistryError::InvalidEndpoint(format!(
+            "no host in {trimmed}"
+        )));
+    }
     Ok(trimmed)
-}
-
-fn authority_of(base: &str) -> Result<String, RegistryError> {
-    let url =
-        Url::parse(base).map_err(|e| RegistryError::InvalidEndpoint(format!("{base}: {e}")))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| RegistryError::InvalidEndpoint(format!("no host in {base}")))?;
-    let port = url.port_or_known_default().unwrap_or(443);
-    Ok(format!("{host}:{port}"))
 }
 
 /// Split a repository into `(registry host, path-within-registry)`. A leading
@@ -192,23 +178,14 @@ impl OciRegistry {
         }
     }
 
-    /// Resolve `(host, path, base url, preflight authority)` for a repository.
-    fn resolve(&self, repository: &str) -> (String, String, String, String) {
+    /// Resolve `(host, path, base url)` for a repository.
+    fn resolve(&self, repository: &str) -> (String, String, String) {
         let (host, path) = split_repository(repository);
-        match &self.registry_override {
-            Some(ep) => (
-                host.to_string(),
-                path.to_string(),
-                ep.registry_base.clone(),
-                ep.registry_authority.clone(),
-            ),
-            None => {
-                let base = base_for_host(host);
-                let authority =
-                    authority_of(&base).expect("derived registry base is a valid https url");
-                (host.to_string(), path.to_string(), base, authority)
-            }
-        }
+        let base = match &self.registry_override {
+            Some(ep) => ep.registry_base.clone(),
+            None => base_for_host(host),
+        };
+        (host.to_string(), path.to_string(), base)
     }
 
     fn cached_token(&self, key: &str) -> Option<String> {
@@ -330,19 +307,6 @@ async fn finish_token(resp: reqwest::Response) -> Result<(String, Option<u64>), 
     Ok((token, expires_in))
 }
 
-async fn probe(authority: &str) -> Result<(), RegistryError> {
-    let connect = TcpStream::connect(authority);
-    match timeout(PREFLIGHT_TIMEOUT, connect).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(RegistryError::NetworkUnavailable(format!(
-            "{authority}: {e}"
-        ))),
-        Err(_) => Err(RegistryError::NetworkUnavailable(format!(
-            "{authority}: connect timeout"
-        ))),
-    }
-}
-
 /// Is `remaining` under a tenth of `limit`? Both are `<count>;w=<seconds>`.
 fn budget_low(limit: &str, remaining: &str) -> bool {
     let count = |v: &str| -> Option<u64> { v.split(';').next()?.trim().parse().ok() };
@@ -352,9 +316,7 @@ fn budget_low(limit: &str, remaining: &str) -> bool {
 #[async_trait::async_trait]
 impl Registry for OciRegistry {
     async fn fetch_digest(&self, image: &ImageRef) -> Result<Digest, RegistryError> {
-        let (host, path, base, authority) = self.resolve(&image.repository);
-        // Fail fast (and cleanly) when the registry can't be reached at all.
-        probe(&authority).await?;
+        let (host, path, base) = self.resolve(&image.repository);
 
         let scope = format!("repository:{path}:pull");
         let cache_key = format!("{host}|{scope}");
@@ -454,20 +416,14 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_cache_authority_with_default_port() {
-        let e = Endpoints::new("https://reg.example.com").unwrap();
-        assert_eq!(e.registry_authority, "reg.example.com:443");
-    }
-
-    #[test]
-    fn endpoints_cache_authority_with_explicit_port() {
-        let e = Endpoints::new("http://localhost:5001").unwrap();
-        assert_eq!(e.registry_authority, "localhost:5001");
-    }
-
-    #[test]
     fn endpoints_reject_garbage_url() {
         let err = Endpoints::new("not a url").unwrap_err();
+        assert!(matches!(err, RegistryError::InvalidEndpoint(_)));
+    }
+
+    #[test]
+    fn endpoints_reject_url_without_host() {
+        let err = Endpoints::new("mailto:user@example.com").unwrap_err();
         assert!(matches!(err, RegistryError::InvalidEndpoint(_)));
     }
 
